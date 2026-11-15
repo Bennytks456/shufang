@@ -4,6 +4,9 @@
 规则：桌面上每个文件夹算一本书，书里的子文件夹算一卷，
 卷里文件名以「第xx章」开头的 .md 算一章。书文件夹里的「封面.jpg/png」（或 cover.jpg）会当封面。以 . 开头的文件夹（如 .草稿）不读。
 写在「不同步的书.txt」里的书不导出，手机上已有的会被移除。
+
+每本书有固定编号（~/.shufang/书的编号.json），手机靠编号认书：
+认的是文件夹本身，所以文件夹改名编号不变；复制搬家的，就按章节名认回原来那本。
 """
 import base64, hashlib, json, re, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -12,6 +15,7 @@ DESKTOP = Path.home() / "Desktop"
 OUT = Path(__file__).resolve().parent.parent / "library.json"
 SKIP = {"Claude"}
 EXCLUDE_FILE = Path(__file__).resolve().parent.parent / "不同步的书.txt"
+IDS_FILE = Path.home() / ".shufang" / "书的编号.json"
 
 
 def excluded():
@@ -123,10 +127,67 @@ def stamp_of(files):
     return hashlib.sha256(json.dumps(sig, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
+def chap_titles(files):
+    return [re.sub(r"_", " ", f.stem, count=1).replace("_", " ") for _, f in files]
+
+
+def load_ids():
+    try:
+        d = json.loads(IDS_FILE.read_text("utf-8"))
+    except Exception:
+        d = {}
+    for k in ("by_inode", "titles", "aliases"):
+        d.setdefault(k, {})
+    return d
+
+
+def assign_ids(scanned):
+    """给每本书一个固定编号，返回 {文件夹名: 编号} 和改名记录 {旧时用过的名字: 编号}"""
+    d = load_ids()
+    here = {str(b.stat().st_ino): b for b, _ in scanned}
+    ids, taken, pending = {}, set(), []
+    for b, files in scanned:
+        ino = str(b.stat().st_ino)
+        if ino in d["by_inode"]:
+            ids[b.name] = d["by_inode"][ino]
+            taken.add(ids[b.name])
+        else:
+            pending.append((b, files, ino))
+    # 编号还在、文件夹却不见了的书：可能是复制到新文件夹再删掉旧的
+    orphans = {i for ino, i in d["by_inode"].items() if ino not in here and i not in taken}
+    for b, files, ino in pending:
+        mine = set(chap_titles(files))
+        best, score = None, 0.0
+        for i in orphans:
+            old = set(d["titles"].get(i, []))
+            if old and mine:
+                s = len(old & mine) / min(len(old), len(mine))
+                if s > score:
+                    best, score = i, s
+        if best is not None and score >= 0.6:
+            i = best
+            orphans.discard(i)
+        else:
+            i, n = b.name, 2
+            while i in taken:
+                i, n = f"{b.name}#{n}", n + 1
+        d["by_inode"][ino] = i
+        ids[b.name] = i
+        taken.add(i)
+    for ino in [ino for ino, i in d["by_inode"].items() if ino not in here and i in taken]:
+        del d["by_inode"][ino]  # 旧文件夹的编号已经交给新文件夹了
+    for b, files in scanned:
+        d["titles"][ids[b.name]] = chap_titles(files)[:500]
+    IDS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    IDS_FILE.write_text(json.dumps(d, ensure_ascii=False, indent=1), "utf-8")
+    return ids, d["aliases"]
+
+
 def excluded_keys():
-    """桌面上被设为不同步的书文件夹名（手机靠这个把它们从书架移除）"""
-    ex = excluded()
-    return sorted(d.name for d in DESKTOP.iterdir() if d.is_dir() and is_excluded(d.name, ex))
+    """桌面上被设为不同步的书的编号（手机靠这个把它们从书架移除）"""
+    ex, by_inode = excluded(), load_ids()["by_inode"]
+    return sorted(by_inode.get(str(d.stat().st_ino), d.name)
+                  for d in DESKTOP.iterdir() if d.is_dir() and is_excluded(d.name, ex))
 
 
 def signature(scanned=None):
@@ -136,14 +197,16 @@ def signature(scanned=None):
 
 def collect(verbose=False, scanned=None):
     books = []
-    for book, files in scanned or scan():
+    scanned = scanned or scan()
+    ids, aliases = assign_ids(scanned)
+    for book, files in scanned:
         chapters = []
         for vol, f in files:
             title = re.sub(r"_", " ", f.stem, count=1).replace("_", " ")
             chapters.append({"t": title, "v": vol_title(vol), "x": clean(f.read_text("utf-8"))})
         # 指纹：修改时间 + 内容，任何一个变了手机都会更新这本书
         h = hashlib.sha256((stamp_of(files) + cover_stamp(book) + json.dumps(chapters, ensure_ascii=False)).encode()).hexdigest()[:16]
-        entry = {"key": book.name, "title": book.name.replace("_", " "), "h": h, "chapters": chapters}
+        entry = {"key": ids[book.name], "title": book.name.replace("_", " "), "h": h, "chapters": chapters}
         cf = cover_file(book)
         if cf:
             try:
@@ -153,7 +216,7 @@ def collect(verbose=False, scanned=None):
         books.append(entry)
         if verbose:
             print(f"  《{book.name}》 {len(chapters)} 章")
-    return {"format": "shufang", "exportedAt": int(time.time()), "books": books, "excluded": excluded_keys()}
+    return {"format": "shufang", "exportedAt": int(time.time()), "books": books, "excluded": excluded_keys(), "aliases": aliases}
 
 
 def main():

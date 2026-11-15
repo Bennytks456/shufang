@@ -250,7 +250,7 @@ async function saveBook(meta, chapters) {
   await DB.put('books', meta);
 }
 
-const VERSION = '15.6.0'; // 大功能升第一位，小改动升第二位，小修补升第三位
+const VERSION = '15.6.1'; // 大功能升第一位，小改动升第二位，小修补升第三位
 
 // 每本「我的书」的同步开关：true 同步，false 不同步，没记录 = 新书，还没决定
 const choices = () => LS.get('syncChoice', {});
@@ -264,7 +264,36 @@ async function migrateChoices() {
 }
 
 // cloud=true：自动同步，只收开关打开的书；false：手动导入 .json，全部放上书架并打开开关
+/* 电脑上书改过名：aliases = { 曾经用过的编号: 现在的编号 }
+   手机上用旧编号存的书并回现在那本：现在那本还没有，就整本搬过去（不用重新下载）；已经有了，就删掉重复的，进度挑有的留 */
+async function applyAliases(aliases) {
+  if (!aliases) return;
+  const ch = choices();
+  for (const [alias, key] of Object.entries(aliases)) {
+    if (alias === key) continue;
+    if (alias in ch) { if (ch[alias] === true && ch[key] !== true) ch[key] = true; delete ch[alias]; }
+    const from = 'pc:' + alias, to = 'pc:' + key;
+    const b = await DB.get('books', from);
+    if (!b) continue;
+    for (const pre of ['prog:', 'pos:']) {
+      const v = localStorage.getItem(pre + from);
+      if (v && !localStorage.getItem(pre + to)) localStorage.setItem(pre + to, v);
+      localStorage.removeItem(pre + from);
+    }
+    const cv = await DB.get('covers', from);
+    if (cv) { if (!(await DB.get('covers', to))) { cv.id = to; await DB.put('covers', cv); } await DB.del('covers', from); }
+    if (!(await DB.get('books', to))) {
+      const c = await DB.get('content', from);
+      b.id = to; await DB.put('books', b);
+      if (c) { c.id = to; await DB.put('content', c); }
+    }
+    await DB.del('books', from); await DB.del('content', from);
+  }
+  LS.set('syncChoice', ch);
+}
+
 async function importLibrary(lib, cloud) {
+  await applyAliases(lib.aliases);
   const books = await DB.all('books');
   const ch = choices();
   if (!cloud) { for (const b of lib.books || []) ch[b.key] = true; LS.set('syncChoice', ch); }
@@ -295,7 +324,8 @@ async function importLibrary(lib, cloud) {
     await saveBook(meta, b.chapters);
     const coverChanged = await syncPcCover(id, b.cover, b.coverId);
     if (R.book && R.book.id === id) { R.chapters = b.chapters; R.book = meta; }
-    if (!diffs) { if (coverChanged && old) changed.push(`《${b.title}》换了封面`); continue; } // 内容一样：只提示封面
+    if (old && old.title !== b.title) changed.push(`《${old.title}》改名为《${b.title}》`);
+    if (!diffs) { if (coverChanged && old) changed.push(`《${b.title}》换了封面`); continue; } // 内容一样：只提示封面、改名
     changed.push(old ? (added > 0 ? `《${b.title}》+${added} 章` : `《${b.title}》有改动`) : `新书《${b.title}》`);
   }
   // 电脑上设为「不同步」的书：从书架移除，阅读进度留着
@@ -443,6 +473,7 @@ $('#btnSync').onclick = () => cloudSync(true);
 // 按章同步：拿目录 → 对出要的书里哪些章本地没有 → 只下载这些 → 拼成跟整包一样的格式交给 importLibrary
 async function syncByChapter(key, v, btn) {
   const { idx, k } = await fetchIdx(key, v);
+  await applyAliases(idx.aliases);
   LS.set('cloudBooks', idx.books.map((b) => ({ key: b.key, title: b.title, count: b.chapters.length })));
   const ch = choices();
   const todo = [], need = new Set();
@@ -469,7 +500,7 @@ async function syncByChapter(key, v, btn) {
     cover: !b.cover ? null : coverOk ? undefined : got.get(b.cover), // undefined = 封面没变，不动它
     coverId: b.cover || null,
   }));
-  return { books, excluded: idx.excluded || [], exportedAt: idx.exportedAt };
+  return { books, excluded: idx.excluded || [], aliases: idx.aliases || {}, exportedAt: idx.exportedAt };
 }
 
 function askKey() {

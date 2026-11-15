@@ -93,7 +93,8 @@ def write_split(lib, key, outdir, saltfile=SALT2):
             used.add(path.name)
             entry["cover"] = f
         books.append(entry)
-    idx = {"format": "shufang2", "exportedAt": lib["exportedAt"], "books": books, "excluded": lib.get("excluded", [])}
+    idx = {"format": "shufang2", "exportedAt": lib["exportedAt"], "books": books, "excluded": lib.get("excluded", []),
+           "aliases": lib.get("aliases", {})}
     (outdir / "idx.bin").write_bytes(b"SF2" + salt + enc(gzip.compress(json.dumps(idx, ensure_ascii=False).encode(), 9)))
     removed = 0
     for path in cdir.glob("*.bin"):
