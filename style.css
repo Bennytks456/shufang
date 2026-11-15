@@ -277,3 +277,15 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .toc li .tt { flex: 1; min-width: 0; }
 .toc li .tp { flex: none; font-size: 12px; color: var(--sub); font-weight: 400; font-variant-numeric: tabular-nums; }
 .toc li .tp.part { color: var(--accent); }
+
+/* V15.6.4：iPhone 上滑动动画结束时，侧边栏偶尔会画不出来（只剩灰底）。
+   打开状态也用 translate3d，并一直保持独立图层；灰底改成淡入淡出，不再切换 display */
+.toc, .read-top, .read-bottom, .panel { will-change: transform; -webkit-backface-visibility: hidden; backface-visibility: hidden; }
+.toc { transform: translate3d(-102%, 0, 0); }
+.toc-open .toc { transform: translate3d(0, 0, 0); }
+.read-top { transform: translate3d(0, -110%, 0); }
+.read-bottom, .panel { transform: translate3d(0, 110%, 0); }
+.menu-on .read-top, .menu-on .read-bottom, .panel-open .panel { transform: translate3d(0, 0, 0); }
+.mask { display: block; opacity: 0; pointer-events: none; transition: opacity .22s ease; }
+.toc-open .mask { display: block; opacity: 1; pointer-events: auto; }
+.toc ol { position: relative; }

@@ -250,7 +250,7 @@ async function saveBook(meta, chapters) {
   await DB.put('books', meta);
 }
 
-const VERSION = '15.6.3'; // 大功能升第一位，小改动升第二位，小修补升第三位
+const VERSION = '15.6.4'; // 大功能升第一位，小改动升第二位，小修补升第三位
 
 // 每本「我的书」的同步开关：true 同步，false 不同步，没记录 = 新书，还没决定
 const choices = () => LS.get('syncChoice', {});
@@ -1235,7 +1235,11 @@ function openToc() {
   document.body.classList.add('toc-open');
   jumpToc();
 }
-function jumpToc() { const cur = $('#tocList .cur'); if (cur) cur.scrollIntoView({ block: 'center' }); }
+// 只滚目录自己，不用 scrollIntoView（它会连带整个页面一起滚，iPhone 上会让目录栏画不出来）
+function jumpToc() {
+  const ol = $('#tocList'), cur = $('#tocList .cur');
+  if (cur) ol.scrollTop = Math.max(0, cur.offsetTop - ol.clientHeight / 2 + cur.offsetHeight / 2);
+}
 function closeToc() { document.body.classList.remove('toc-open'); }
 $('#btnToc').onclick = openToc;
 $('#tocJump').onclick = jumpToc;
