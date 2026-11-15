@@ -250,7 +250,7 @@ async function saveBook(meta, chapters) {
   await DB.put('books', meta);
 }
 
-const VERSION = '15.6.1'; // 大功能升第一位，小改动升第二位，小修补升第三位
+const VERSION = '15.6.2'; // 大功能升第一位，小改动升第二位，小修补升第三位
 
 // 每本「我的书」的同步开关：true 同步，false 不同步，没记录 = 新书，还没决定
 const choices = () => LS.get('syncChoice', {});
@@ -307,18 +307,24 @@ async function importLibrary(lib, cloud) {
     if (same) continue;
     const added = old ? b.chapters.length - old.count : 0;
     // 红点：新加的章，和已经读过但被改过的章（没开始读的书不标）
+    // 红点按章名记（删章、插章都不会错位）。标的是：新加的章，和读过（哪怕一点）之后又改过的章
     let upd = [], diffs = !old;
     if (old) {
       const oc = ((await DB.get('content', id)) || {}).chapters || [];
-      const p = progOf(id);
-      const set = new Set((old.upd || []).filter((i) => i < b.chapters.length));
+      const p = progOf(id), pos = getPos(id);
+      const now = new Set(b.chapters.map((c) => c.t)), had = new Set(oc.map((c) => c.t));
+      const set = new Set(updTitles(old.upd, oc).filter((t) => now.has(t)));
+      const oldBy = new Map(oc.map((c) => [c.t, c])); // 按章名对照，中间插章、删章不会让后面的章都算「改过」
+      if (oc.length !== b.chapters.length || oc.some((c, i) => c.t !== b.chapters[i].t)) diffs = true;
       b.chapters.forEach((c, i) => {
-        const o = oc[i];
-        if (o && o.t === c.t && o.x === c.x) return;
+        const o = oldBy.get(c.t);
+        if (o && o.x === c.x) return;
         diffs = true;
-        if (p && (i >= oc.length || i <= p.c)) set.add(i);
+        const touched = pos ? !!pos[c.t] : !!p && i <= p.c;
+        if (p && (!o || touched)) set.add(c.t);
       });
-      upd = [...set].sort((x, y) => x - y);
+      upd = [...set];
+      markUnread(id, upd);
     }
     const meta = { id, title: b.title, source: 'pc', size, h: b.h, upd, addedAt: old ? old.addedAt : Date.now() };
     await saveBook(meta, b.chapters);
@@ -876,7 +882,7 @@ function setCur(i, force) {
   $('#infoChap').textContent = R.chapters[i].t;
   $('#chapSlider').max = R.chapters.length - 1;
   $('#chapSlider').value = i;
-  clearUpd(R.book, [i]);
+  clearUpd(R.book, [R.chapters[i].t]);
 }
 
 // 连着读：快到底就把下一章接在后面
@@ -916,6 +922,30 @@ function trackCur() {
   const ni = +cur.dataset.i;
   if (ni > R.c && R.moved) recordPos(R.c, 1);
   setCur(ni);
+}
+
+// 红点以前按「第几章」记，转成章名
+function updTitles(upd, chapters) {
+  return (upd || []).map((u) => (typeof u === 'number' ? (chapters[u] || {}).t : u)).filter(Boolean);
+}
+// 有红点的章当成没读：「读完」拿掉；读到一半的保留位置
+function markUnread(id, titles) {
+  const pos = getPos(id);
+  if (!pos || !titles.length) return;
+  for (const t of titles) if (pos[t]) pos[t] = [pos[t][1] ? 0 : pos[t][0], 0];
+  LS.set('pos:' + id, pos);
+}
+// V15.6.2 一次性修正：红点转成章名；有红点却被标成「读完」的章改回没读
+async function fixDots() {
+  if (LS.get('dotFix1', false)) return;
+  for (const b of await DB.all('books')) {
+    if (!b.upd || !b.upd.length) continue;
+    const c = await DB.get('content', b.id);
+    const titles = updTitles(b.upd, (c && c.chapters) || []);
+    b.upd = titles; await DB.put('books', b);
+    markUnread(b.id, titles);
+  }
+  LS.set('dotFix1', true);
 }
 
 async function clearUpd(book, idx) {
@@ -1192,8 +1222,9 @@ function openToc() {
   let html = '', vol = null;
   R.chapters.forEach((ch, i) => {
     if (ch.v !== vol) { vol = ch.v; if (vol) html += `<li class="vol">${esc(vol)}</li>`; }
-    const upd = R.book.upd && R.book.upd.includes(i) ? ' upd' : '';
-    const e = pos[ch.t];
+    const dotted = !!(R.book.upd && R.book.upd.includes(ch.t));
+    const upd = dotted ? ' upd' : '';
+    const e = dotted && pos[ch.t] && pos[ch.t][1] ? null : pos[ch.t];
     const tag = !e ? '' : e[1] ? '读完' : e[0] > 0.02 ? `${Math.round(e[0] * 100)}%` : '';
     const cls = i === R.c ? 'cur' : e && e[1] ? 'read' : '';
     html += `<li data-i="${i}" class="${cls}${upd}"><span class="tt">${esc(ch.t)}</span>${tag ? `<span class="tp${e[1] ? '' : ' part'}">${tag}</span>` : ''}</li>`;
@@ -1265,7 +1296,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) saveP
 applySettings();
 renderShelf();
 updateSyncBtn();
-migrateChoices().then(() => cloudSync(false));
+migrateChoices().then(fixDots).then(() => { renderShelf(); cloudSync(false); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { cloudSync(false); checkUpdate(false); } });
 setInterval(() => { if (!document.hidden) cloudSync(false); }, 60000);
 setTimeout(() => checkUpdate(false), 1500);
