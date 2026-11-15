@@ -250,7 +250,7 @@ async function saveBook(meta, chapters) {
   await DB.put('books', meta);
 }
 
-const VERSION = '15.6.2'; // 大功能升第一位，小改动升第二位，小修补升第三位
+const VERSION = '15.6.3'; // 大功能升第一位，小改动升第二位，小修补升第三位
 
 // 每本「我的书」的同步开关：true 同步，false 不同步，没记录 = 新书，还没决定
 const choices = () => LS.get('syncChoice', {});
@@ -983,8 +983,9 @@ function saveProgress() {
   if (R.moved) recordPos(R.c, r); // 真的读过（滑过、翻过页）才记；单纯跳进跳出不算
 }
 
-/* 每章各自记住读到哪里：pos:<书> = { 章名: [读到最远的比例, 读完过没有] }
-   跳着看时，回到某一章就接着上次的地方；读完的章再点进去从章首开始 */
+/* 每章各自记住读到哪里：pos:<书> = { 章名: [最后读到的比例, 读完过没有] }
+   跳着看时，回到某一章就接着上次的地方；读完的章再点进去从章首开始，重读时进度跟着更新。
+   「读完过没有」只用来算书架上几章未读，重读不会让它变回未读 */
 const DONE = 0.97;
 const getPos = (id) => LS.get('pos:' + id, null);
 function ensurePos(book, chapters) {
@@ -1001,7 +1002,7 @@ function recordPos(i, r) {
   if (!R.book || !R.chapters[i]) return;
   const pos = ensurePos(R.book, R.chapters);
   const t = R.chapters[i].t, old = pos[t] || [0, 0];
-  const nr = Math.max(old[0], Math.round(r * 1000) / 1000);
+  const nr = Math.round(r * 1000) / 1000;
   const nd = old[1] || (r >= DONE ? 1 : 0);
   if (nr === old[0] && nd === old[1]) return;
   pos[t] = [nr, nd];
@@ -1009,7 +1010,7 @@ function recordPos(i, r) {
 }
 function resumeRatio(i) {
   const e = (getPos(R.book.id) || {})[R.chapters[i].t];
-  return e && !e[1] && e[0] < DONE ? e[0] : 0;
+  return e && e[0] < DONE ? e[0] : 0;
 }
 // 读完了几章（没有记录就返回 null，用旧算法）
 function doneCount(id) {
@@ -1224,10 +1225,11 @@ function openToc() {
     if (ch.v !== vol) { vol = ch.v; if (vol) html += `<li class="vol">${esc(vol)}</li>`; }
     const dotted = !!(R.book.upd && R.book.upd.includes(ch.t));
     const upd = dotted ? ' upd' : '';
-    const e = dotted && pos[ch.t] && pos[ch.t][1] ? null : pos[ch.t];
-    const tag = !e ? '' : e[1] ? '读完' : e[0] > 0.02 ? `${Math.round(e[0] * 100)}%` : '';
-    const cls = i === R.c ? 'cur' : e && e[1] ? 'read' : '';
-    html += `<li data-i="${i}" class="${cls}${upd}"><span class="tt">${esc(ch.t)}</span>${tag ? `<span class="tp${e[1] ? '' : ' part'}">${tag}</span>` : ''}</li>`;
+    const e = dotted && pos[ch.t] && pos[ch.t][0] >= DONE ? null : pos[ch.t];
+    const full = !!e && e[0] >= DONE;
+    const tag = !e ? '' : full ? '100%' : `${Math.round(e[0] * 100)}%`;
+    const cls = i === R.c ? 'cur' : full ? 'read' : '';
+    html += `<li data-i="${i}" class="${cls}${upd}"><span class="tt">${esc(ch.t)}</span>${tag ? `<span class="tp${full ? '' : ' part'}">${tag}</span>` : ''}</li>`;
   });
   $('#tocList').innerHTML = html;
   document.body.classList.add('toc-open');
