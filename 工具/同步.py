@@ -25,7 +25,10 @@ HOME = Path.home() / ".shufang"
 KEYFILE = HOME / "密钥.txt"
 REPO = HOME / "data"
 REMOTE = "https://github.com/Bennytks456/shufang-data.git"
-GIT = ["git", "-c", "user.name=Bennytks456", "-c", "user.email=bennytks456@users.noreply.github.com"]
+# 网络卡住（每秒不到 1 KB 持续 60 秒）就放弃，不会一直挂着；也不弹出要密码的提示
+GIT = ["git", "-c", "user.name=Bennytks456", "-c", "user.email=bennytks456@users.noreply.github.com",
+       "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"]
+GIT_ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 ALPHA = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # 去掉容易看错的 I L O 0 1
 
 
@@ -126,18 +129,26 @@ def main():
     new_files, removed = write_split(lib, key, REPO)
     (REPO / "ver.json").write_text(json.dumps({"v": digest, "at": lib["exportedAt"], "s": 2}))
     (REPO / ".nojekyll").write_text("")
-    run = lambda *c: subprocess.run([*GIT, *c], cwd=REPO, check=True, capture_output=True, text=True)
+    run = lambda *c, t=60: subprocess.run([*GIT, *c], cwd=REPO, check=True, capture_output=True, text=True, env=GIT_ENV, timeout=t)
     if not (REPO / ".git").exists():
         run("init", "-q", "-b", "main"); run("remote", "add", "origin", REMOTE)
     # 每次都只留一个提交，旧版本不堆在网上
     run("checkout", "-q", "--orphan", "tmp"); run("add", "-A")
     run("commit", "-q", "-m", f"sync {digest}")
     subprocess.run([*GIT, "branch", "-D", "main"], cwd=REPO, capture_output=True)
-    run("branch", "-m", "main"); run("push", "-q", "-f", "origin", "main")
+    run("branch", "-m", "main"); run("push", "-q", "-f", "origin", "main", t=300)
     stamp.write_text(digest)
     n = sum(len(b["chapters"]) for b in lib["books"])
     log(f"已上传 {len(lib['books'])} 本 {n} 章（整包 {len(blob) // 1024} KB；按章新写 {new_files} 个、删掉 {removed} 个）")
 
 
 if __name__ == "__main__":
-    main()
+    import signal
+    signal.signal(signal.SIGALRM, lambda *a: (log("超过 15 分钟没跑完，这次先放弃，下次再试"), os._exit(1)))
+    signal.alarm(15 * 60)  # 整个同步最多跑 15 分钟，免得卡住后面每一次
+    try:
+        main()
+    except subprocess.TimeoutExpired as e:
+        log(f"上传超时（{' '.join(map(str, e.cmd[-4:]))}），下次再试")
+    except subprocess.CalledProcessError as e:
+        log(f"上传失败：{(e.stderr or '').strip()[:200]}，下次再试")
