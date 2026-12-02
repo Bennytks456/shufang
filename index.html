@@ -11,7 +11,7 @@
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-192.png">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=15.6.5">
+<link rel="stylesheet" href="style.css?v=16.0.0">
 <title>书房</title>
 </head>
 <body>
@@ -47,6 +47,7 @@
   <div id="readTop" class="read-top">
     <button id="btnBack" class="icon-btn" aria-label="返回">‹</button>
     <div id="readTitle" class="read-title"></div>
+    <button id="btnMark" class="icon-btn mark" aria-label="加书签">☆</button>
     <button id="btnReadMore" class="icon-btn more" aria-label="更多">⋯</button>
     <button id="btnToc" class="icon-btn" aria-label="目录">☰</button>
   </div>
@@ -65,7 +66,13 @@
       <button class="tool" id="tLight"><b>☼</b>亮度</button>
       <button class="tool" id="tFont"><b>Aa</b>字体排版</button>
       <button class="tool" id="tNight"><b id="tNightIco">☾</b><span id="tNightTxt">夜间</span></button>
+      <button class="tool" id="tTts"><b>▶</b><span id="tTtsTxt">听书</span></button>
     </div>
+  </div>
+
+  <div id="ttsBar" class="ttsbar" hidden>
+    <button id="ttsPlay">暂停</button><button id="ttsPrev">上一段</button><button id="ttsNext">下一段</button>
+    <button id="ttsRate">1.0×</button><button id="ttsVoice">声音</button><button id="ttsStop" aria-label="停止听书">✕</button>
   </div>
 
   <div id="panel" class="panel">
@@ -95,6 +102,11 @@
 <div id="tocMask" class="mask"></div>
 <aside id="toc" class="toc">
   <div class="toc-head"><span id="tocBook"></span><button id="tocJump" class="txt-btn">定位</button></div>
+  <div id="tocTabs" class="toc-tabs">
+    <button data-tab="toc" class="on">目录<i></i></button><button data-tab="marks">书签<i></i></button><button data-tab="notes">笔记<i></i></button><button data-tab="find">搜索<i></i></button>
+  </div>
+  <div id="tocFind" class="toc-find" hidden><input id="findInput" type="search" placeholder="搜这本书，比如人名" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+  <div id="tocBar" class="toc-bar" hidden></div>
   <ol id="tocList"></ol>
 </aside>
 
@@ -114,6 +126,15 @@
   </div>
 </div>
 
+<div id="noteDlg" class="notedlg">
+  <div class="keybox">
+    <div class="keytitle">记一笔</div>
+    <div id="noteQuote" class="notequote"></div>
+    <textarea id="noteInput" rows="3" placeholder="哪里有问题、想怎么改（可以不写，只做个记号）"></textarea>
+    <div class="keybtns"><button id="noteCancel">取消</button><button id="noteDel" class="danger" hidden>删除</button><button id="noteOk" class="ok">保存</button></div>
+  </div>
+</div>
+
 <div id="pickDlg" class="pickdlg">
   <div class="keybox">
     <div class="keytitle">同步哪些书</div>
@@ -128,7 +149,7 @@
 <div id="warm" class="overlay"></div>
 <div id="dim" class="overlay"></div>
 
-<script src="zip.js?v=15.6.5"></script>
-<script src="app.js?v=15.6.5"></script>
+<script src="zip.js?v=16.0.0"></script>
+<script src="app.js?v=16.0.0"></script>
 </body>
 </html>

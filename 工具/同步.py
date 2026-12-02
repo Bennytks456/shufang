@@ -80,6 +80,20 @@ def log(*a):
     print(time.strftime("%m-%d %H:%M"), *a, flush=True)
 
 
+LAST_SAID = HOME / ".上一句"
+
+
+def log_idle(msg):
+    """「没有变化」这类话，跟上一句一样就不重复写，日志里只留有事的。"""
+    try:
+        if LAST_SAID.read_text("utf-8") == msg:
+            return
+    except OSError:
+        pass
+    log(msg)
+    LAST_SAID.write_text(msg, "utf-8")
+
+
 def is_auto():
     """定时任务会先放一个记号再叫醒同步；没有记号 = 手动运行 = 马上全部上传"""
     if "--auto" in sys.argv:
@@ -220,6 +234,7 @@ def publish(digest):
 
 def main():
     key = get_key()
+    (HOME / "最后一次检查.txt").write_text(time.strftime("%Y-%m-%d %H:%M:%S") + "\n", "utf-8")  # 定时任务还在跑的证据
     scanned = exp.scan()
     ids, aliases = exp.assign_ids(scanned)
     state = load_state()
@@ -231,7 +246,7 @@ def main():
     digest = digest_of(books, aliases, excluded)
     note = f"（{held} 章还在写，先不传）" if held else ""
     if STAMP.exists() and STAMP.read_text().strip() == digest and "--force" not in sys.argv:
-        log("没有变化" + note); return
+        log_idle("没有变化" + note); return
     if "--dry" in sys.argv:
         log(f"试跑：读到 {len(books)} 本{note}"); return
     REPO.mkdir(parents=True, exist_ok=True)
@@ -240,6 +255,7 @@ def main():
     STATE.write_text(json.dumps(new_state, ensure_ascii=False), "utf-8")
     STAMP.write_text(digest)
     log(f"已上传 {len(out)} 本 {stats['chapters']} 章（新写 {stats['new']} 个、删掉 {stats['removed']} 个）" + note)
+    LAST_SAID.unlink(missing_ok=True)  # 上传之后的第一句「没有变化」还是会记一次
 
 
 if __name__ == "__main__":

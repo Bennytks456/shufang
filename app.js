@@ -84,7 +84,7 @@ const THEMES = [
   { id: 'night', name: '夜间', c: '#16161a', dark: true }, { id: 'black', name: '纯黑', c: '#000000', dark: true },
 ];
 const TYPE_DEFAULTS = { fs: 19, lh: 1.85, pg: 0.7, ls: 0, pad: 22, font: 'serif', en: 'none' };
-const DEFAULTS = { ...TYPE_DEFAULTS, theme: 'paper', lastDay: 'paper', auto: true, bright: 100, warm: false, warmLv: 18, mode: 'tap', flow: 'swipe' };
+const DEFAULTS = { ...TYPE_DEFAULTS, theme: 'paper', lastDay: 'paper', auto: true, bright: 100, warm: false, warmLv: 18, mode: 'tap', flow: 'swipe', ttsRate: 1, ttsVoice: '' };
 const savedSettings = LS.get('settings', {});
 const settings = Object.assign({}, DEFAULTS, savedSettings);
 if ('serif' in settings) { if (!savedSettings.font) settings.font = settings.serif ? 'serif' : 'sys'; delete settings.serif; }
@@ -250,7 +250,7 @@ async function saveBook(meta, chapters) {
   await DB.put('books', meta);
 }
 
-const VERSION = '15.6.5'; // 大功能升第一位，小改动升第二位，小修补升第三位
+const VERSION = '16.0.0'; // 大功能升第一位，小改动升第二位，小修补升第三位
 
 // 每本「我的书」的同步开关：true 同步，false 不同步，没记录 = 新书，还没决定
 const choices = () => LS.get('syncChoice', {});
@@ -263,7 +263,6 @@ async function migrateChoices() {
   LS.set('syncChoice', c); localStorage.removeItem('hiddenPc');
 }
 
-// cloud=true：自动同步，只收开关打开的书；false：手动导入 .json，全部放上书架并打开开关
 /* 电脑上书改过名：aliases = { 曾经用过的编号: 现在的编号 }
    手机上用旧编号存的书并回现在那本：现在那本还没有，就整本搬过去（不用重新下载）；已经有了，就删掉重复的，进度挑有的留 */
 async function applyAliases(aliases) {
@@ -292,6 +291,7 @@ async function applyAliases(aliases) {
   LS.set('syncChoice', ch);
 }
 
+// cloud=true：自动同步，只收开关打开的书；false：手动导入旧格式的 .json，全部放上书架并打开开关
 async function importLibrary(lib, cloud) {
   await applyAliases(lib.aliases);
   const books = await DB.all('books');
@@ -306,11 +306,10 @@ async function importLibrary(lib, cloud) {
     const same = b.h ? old && old.h === b.h : old && old.count === b.chapters.length && old.size === size;
     if (same) continue;
     const added = old ? b.chapters.length - old.count : 0;
-    // 红点：新加的章，和已经读过但被改过的章（没开始读的书不标）
     // 红点按章名记（删章、插章都不会错位）。标的是：新加的章，和读过（哪怕一点）之后又改过的章
-    let upd = [], diffs = !old;
+    let upd = [], diffs = !old, oc = [];
     if (old) {
-      const oc = ((await DB.get('content', id)) || {}).chapters || [];
+      oc = ((await DB.get('content', id)) || {}).chapters || [];
       const p = progOf(id), pos = getPos(id);
       const now = new Set(b.chapters.map((c) => c.t)), had = new Set(oc.map((c) => c.t));
       const set = new Set(updTitles(old.upd, oc).filter((t) => now.has(t)));
@@ -326,10 +325,23 @@ async function importLibrary(lib, cloud) {
       upd = [...set];
       markUnread(id, upd);
     }
-    const meta = { id, title: b.title, source: 'pc', size, h: b.h, upd, addedAt: old ? old.addedAt : Date.now() };
+    const meta = { id, title: b.title, source: 'pc', size, h: b.h, upd, addedAt: old ? old.addedAt : Date.now(),
+      newAt: diffs ? Date.now() : (old && (old.newAt || old.updatedAt)) || Date.now() }; // newAt：内容上次有变化的时间，给书架「最近更新」排序用
     await saveBook(meta, b.chapters);
     const coverChanged = await syncPcCover(id, b.cover, b.coverId);
-    if (R.book && R.book.id === id) { R.chapters = b.chapters; R.book = meta; }
+    const pg = progOf(id);
+    if (pg && old) { // 进度跟着章名走
+      const t = pg.t || (oc[pg.c] || {}).t;
+      const ni = t ? b.chapters.findIndex((c) => c.t === t) : -1;
+      if (ni >= 0 && (ni !== pg.c || !pg.t)) LS.set('prog:' + id, { ...pg, c: ni, t });
+    }
+    if (R.book && R.book.id === id) { // 正在看这本：按章名对回当前这一章，内容有变就原地重画
+      const curT = (R.chapters[R.c] || {}).t, ratio = curRatio(), moved = R.moved;
+      R.chapters = b.chapters; R.book = meta;
+      let ni = b.chapters.findIndex((c) => c.t === curT);
+      if (ni < 0) ni = Math.min(R.c, b.chapters.length - 1);
+      if (diffs) { R.c = ni; renderChapter(ratio); R.moved = moved; if (TTS.on) TTS.ci = ni; }
+    }
     if (old && old.title !== b.title) changed.push(`《${old.title}》改名为《${b.title}》`);
     if (!diffs) { if (coverChanged && old) changed.push(`《${b.title}》换了封面`); continue; } // 内容一样：只提示封面、改名
     changed.push(old ? (added > 0 ? `《${b.title}》+${added} 章` : `《${b.title}》有改动`) : `新书《${b.title}》`);
@@ -352,6 +364,7 @@ async function importFile(file) {
   const buf = await file.arrayBuffer();
   if (ext === 'json') {
     const lib = JSON.parse(decodeText(buf));
+    if (lib.format === 'shufang-backup') return restoreBackup(lib);
     if (!lib.books) throw new Error('不是书房导出的书包');
     return importLibrary(lib);
   }
@@ -514,11 +527,52 @@ function coverStyle(title) {
   return `background: linear-gradient(160deg, hsl(${h} 38% 42%), hsl(${(h + 30) % 360} 45% 26%))`;
 }
 const progOf = (id) => LS.get('prog:' + id, null);
+// 进度按章名认：电脑上删章、插章后，还是回到原来那一章
+function progIndex(p, chapters) {
+  if (!p) return 0;
+  if (p.t && (chapters[p.c] || {}).t !== p.t) { const i = chapters.findIndex((c) => c.t === p.t); if (i >= 0) return i; }
+  return clamp(p.c || 0, 0, Math.max(0, chapters.length - 1));
+}
+
+// 书架排列方式
+const SORTS = { recent: '最近读的在前', updated: '最近更新的在前', title: '按书名', manual: '自己排' };
+const shelfSort = () => { const v = LS.get('shelfSort', 'recent'); return SORTS[v] ? v : 'recent'; };
+function sortBooks(books) {
+  const mode = shelfSort();
+  if (mode === 'updated') books.sort((a, b) => (b.newAt || b.updatedAt || b.addedAt || 0) - (a.newAt || a.updatedAt || a.addedAt || 0));
+  else if (mode === 'title') books.sort((a, b) => a.title.localeCompare(b.title, 'zh-Hans-CN'));
+  else if (mode === 'manual') {
+    const order = LS.get('shelfOrder', []);
+    const at = (b) => { const i = order.indexOf(b.id); return i < 0 ? 1e9 : i; }; // 新来的书排在最后
+    books.sort((a, b) => at(a) - at(b) || (b.addedAt || 0) - (a.addedAt || 0));
+  } else {
+    const key = (b) => { const p = progOf(b.id); return p ? [1, p.at] : [0, b.addedAt]; };
+    books.sort((a, b) => { const x = key(a), y = key(b); return y[0] - x[0] || y[1] - x[1]; });
+  }
+  return books;
+}
+async function chooseSort() {
+  const cur = shelfSort();
+  const v = await sheet('书架怎么排', Object.entries(SORTS).map(([k, name]) => ({ label: (k === cur ? '✓ ' : '') + name, value: k })));
+  if (!v) return;
+  if (v === 'manual') LS.set('shelfOrder', $$('#books .book').map((x) => x.dataset.id)); // 从现在的顺序开始排
+  LS.set('shelfSort', v);
+  await renderShelf();
+  if (v === 'manual') { setManaging(true); toast('点书下面的 ◀ ▶ 调顺序，调好点「完成」', 3500); }
+  else toast('书架：' + SORTS[v]);
+}
+function moveBook(id, d) {
+  const ids = $$('#books .book').map((x) => x.dataset.id); // 现在屏幕上的顺序
+  const i = ids.indexOf(id), j = i + d;
+  if (i < 0 || j < 0 || j >= ids.length) return;
+  [ids[i], ids[j]] = [ids[j], ids[i]];
+  LS.set('shelfOrder', ids);
+  renderShelf();
+}
 
 async function renderShelf() {
-  const books = await DB.all('books');
-  const key = (b) => { const p = progOf(b.id); return p ? [1, p.at] : [0, b.addedAt]; };
-  books.sort((a, b) => { const x = key(a), y = key(b); return y[0] - x[0] || y[1] - x[1]; });
+  const books = sortBooks(await DB.all('books'));
+  $('#shelf').classList.toggle('manual', shelfSort() === 'manual');
   $('#empty').hidden = books.length > 0;
   $('#emptyBtn').textContent = LS.get('syncKey', '') ? '选择要同步的书' : '填同步密钥，拿电脑上的书';
   const covers = Object.fromEntries((await DB.all('covers')).map((c) => [c.id, c.phone || c.pc]));
@@ -533,14 +587,15 @@ async function renderShelf() {
         : `<div class="cover" style="${coverStyle(b.title)}">${dot}<div class="ct ${b.title.length > 9 ? 'xl' : b.title.length > 6 ? 'l' : ''}">${esc(b.title.slice(0, 16))}</div>
       <div class="cs">${b.source === 'pc' ? '我的书' : ''}</div></div>`}
       <div class="name">${esc(b.title)}</div><div class="prog${unread && p ? ' unread' : ''}">${txt}</div>
+      <div class="mv"><button data-mv="-1" aria-label="往前移">◀</button><button data-mv="1" aria-label="往后移">▶</button></div>
       <button class="del" data-del="${esc(b.id)}">×</button></div>`;
   }).join('');
-  const last = books.find((b) => progOf(b.id));
+  const last = books.filter((b) => progOf(b.id)).sort((a, b) => progOf(b.id).at - progOf(a.id).at)[0]; // 最近读的那本
   const rc = $('#recent');
   if (last) {
     const p = progOf(last.id);
-    const c = await DB.get('content', last.id);
-    const ct = c && c.chapters[p.c] ? c.chapters[p.c].t : '';
+    let ct = p.t; // 进度里记了章名，不用把整本书读出来
+    if (!ct) { const c = await DB.get('content', last.id); ct = c && c.chapters[p.c] ? c.chapters[p.c].t : ''; }
     const ldc = doneCount(last.id);
     const left = ldc !== null ? Math.max(0, last.count - ldc) : Math.max(0, last.count - p.c - (p.r >= DONE ? 1 : 0));
     rc.innerHTML = `<div class="lbl">继续阅读</div><div class="t">${esc(last.title)}</div><div class="c">${esc(ct)}${left ? ` · 还有 ${left} 章未读` : ''}</div>`;
@@ -551,26 +606,16 @@ async function renderShelf() {
 $('#recent').onclick = (e) => openBook(e.currentTarget.dataset.id);
 
 /* 底部弹出菜单（不用系统 confirm，手机主屏 APP 里更可靠） */
-let releaseSheet = () => {};
 function sheet(title, items) {
   return new Promise((done) => {
     const box = $('#sheet');
     box.querySelector('.sheet-title').textContent = title;
     const list = box.querySelector('.sheet-list');
     list.innerHTML = items.map((it, i) => `<button data-i="${i}" class="${it.danger ? 'danger' : ''}">${esc(it.label)}</button>`).join('');
-    const close = (v) => { document.body.classList.remove('sheet-open'); box.onclick = null; releaseSheet = () => {}; done(v); };
+    const close = (v) => { document.body.classList.remove('sheet-open'); box.onclick = null; done(v); };
     box.onclick = (e) => {
       const b = e.target.closest('button[data-i]');
-      if (b) {
-        const it = items[+b.dataset.i];
-        if (it.now) it.now();
-        if (it.hold) { // 先不收：让 iPhone 的选图菜单贴着这一行弹出
-          list.querySelectorAll('button').forEach((x) => x.classList.toggle('held', x === b));
-          releaseSheet = () => close(it.value);
-          return;
-        }
-        close(it.value);
-      }
+      if (b) close(items[+b.dataset.i].value);
       else if (e.target.closest('.sheet-cancel') || e.target === box) close(null);
     };
     document.body.classList.add('sheet-open');
@@ -691,17 +736,34 @@ async function exportBook(b) {
   await shareFile(`${b.title}.txt`, bookToTxt(b.title, c.chapters), 'text/plain');
 }
 
+// 完整备份：书、阅读进度、每章读到哪、书签笔记、封面、排版设置。同步密钥不放进去。
+const BACKUP_KEYS = ['settings', 'syncChoice', 'shelfSort', 'shelfOrder'];
+const BACKUP_PREFIX = ['prog:', 'pos:', 'notes:', 'marks:'];
 async function exportAll() {
   const books = await DB.all('books');
   if (!books.length) { toast('书架是空的'); return; }
+  toast('正在打包备份…', 8000);
   const out = [];
-  for (const b of books) {
-    const c = await DB.get('content', b.id);
-    out.push({ key: b.source === 'pc' ? b.id.slice(3) : b.id, title: b.title, chapters: c.chapters });
+  for (const b of books) out.push({ meta: b, chapters: ((await DB.get('content', b.id)) || {}).chapters || [] });
+  const ls = {};
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (BACKUP_KEYS.includes(k) || BACKUP_PREFIX.some((p) => k.startsWith(p))) ls[k] = localStorage.getItem(k);
   }
   const d = new Date();
   await shareFile(`书房备份_${d.getMonth() + 1}月${d.getDate()}日.json`,
-    JSON.stringify({ format: 'shufang', exportedAt: Math.floor(d / 1000), books: out }), 'application/json');
+    JSON.stringify({ format: 'shufang-backup', version: VERSION, exportedAt: Math.floor(d / 1000), books: out, covers: await DB.all('covers'), ls }), 'application/json');
+}
+async function restoreBackup(data) {
+  const n = (data.books || []).length;
+  const ok = await sheet(`恢复这份备份？里面有 ${n} 本书，连同阅读进度、书签笔记、封面和排版设置。书架上同一本书会换成备份里的版本。`, [{ label: '恢复', value: 1 }]);
+  if (!ok) { toast('没有恢复', 1200); return; }
+  for (const b of data.books || []) { await DB.put('books', b.meta); await DB.put('content', { id: b.meta.id, chapters: b.chapters }); }
+  for (const c of data.covers || []) await DB.put('covers', c);
+  for (const [k, v] of Object.entries(data.ls || {})) localStorage.setItem(k, v);
+  Object.assign(settings, DEFAULTS, LS.get('settings', {})); applySettings();
+  LS.set('cloudVer', ''); // 下次同步重新对一遍
+  toast(`已恢复 ${n} 本书和阅读进度`, 3000);
 }
 
 async function bookMenu(id) {
@@ -743,6 +805,8 @@ $('#books').addEventListener('contextmenu', (e) => {
 
 $('#books').addEventListener('click', async (e) => {
   if (Date.now() - menuAt < 800) return;
+  const mv = e.target.closest('[data-mv]');
+  if (mv) { moveBook(mv.closest('.book').dataset.id, +mv.dataset.mv); return; }
   const del = e.target.closest('[data-del]');
   if (del) { const b = await DB.get('books', del.dataset.del); if (b) deleteBook(b); return; }
   const bk = e.target.closest('.book');
@@ -755,11 +819,13 @@ $('#btnManage').onclick = async () => {
   const items = [{ label: '编辑书架（点书删除或导出）', value: 'edit' }];
   if (hasKey) items.push({ label: '选择同步哪些书', value: 'pick' });
   items.push({ label: hasKey ? '同步密钥（已设置）' : '设置同步密钥', value: 'key' });
-  items.push({ label: '备份全部书（导出 .json）', value: 'all' });
+  items.push({ label: `书架排列：${SORTS[shelfSort()]}`, value: 'sort' });
+  items.push({ label: '完整备份（书、进度、笔记、封面）', value: 'all' });
   items.push({ label: `检查更新（现在是 V${VERSION}）`, value: 'update' });
   const act = await sheet(`书架 · V${VERSION}`, items);
   if (act === 'update') checkUpdate(true);
   if (act === 'all') exportAll();
+  if (act === 'sort') chooseSort();
   if (act === 'edit') setManaging(true);
   if (act === 'key') askKey();
   if (act === 'pick') openPick();
@@ -847,6 +913,7 @@ function secHtml(i) {
 function renderChapter(ratio = 0) {
   R.moved = false;
   $('#content').innerHTML = secHtml(R.c);
+  markNoted();
   $('#readTitle').textContent = R.book.title;
   setCur(R.c, true);
   requestAnimationFrame(() => {
@@ -874,6 +941,7 @@ function fillDown() {
     if (lastI >= R.chapters.length - 1) return;
     if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > scroller.clientHeight * 2) return;
     $('#content').insertAdjacentHTML('beforeend', secHtml(lastI + 1));
+    markNoted();
   }
 }
 // 连着读：快到顶就把上一章接在前面（停下来再接，免得滚动时跳）
@@ -883,6 +951,7 @@ function fillUp() {
   if (firstI <= 0 || scroller.scrollTop > scroller.clientHeight) return;
   const before = scroller.scrollHeight;
   $('#content').insertAdjacentHTML('afterbegin', secHtml(firstI - 1));
+  markNoted();
   scroller.scrollTop += scroller.scrollHeight - before;
 }
 // 连着读：离当前章太远的章拿掉，页面不会越来越长
@@ -960,7 +1029,7 @@ function updateInfo() {
 function saveProgress() {
   if (!R.book) return;
   const r = curRatio();
-  LS.set('prog:' + R.book.id, { c: R.c, r, at: Date.now() });
+  LS.set('prog:' + R.book.id, { c: R.c, t: (R.chapters[R.c] || {}).t, r, at: Date.now() });
   if (R.moved) recordPos(R.c, r); // 真的读过（滑过、翻过页）才记；单纯跳进跳出不算
 }
 
@@ -1016,6 +1085,7 @@ function goChapter(i, ratio) {
   if (i < 0 || i >= R.chapters.length) { toast(i < 0 ? '已经是第一章' : '已经是最后一章'); return; }
   saveProgress(); // 先记下正在读的这一章读到哪
   R.c = i; renderChapter(ratio === undefined ? resumeRatio(i) : ratio);
+  if (TTS.on && !TTS.auto) ttsFollow(i); // 听书时自己换了章：从新的这章接着读
 }
 
 async function openBook(id) {
@@ -1025,7 +1095,7 @@ async function openBook(id) {
   R.book = book; R.chapters = c.chapters;
   ensurePos(book, c.chapters);
   const p = progOf(id) || { c: 0, r: 0 };
-  R.c = Math.min(p.c, R.chapters.length - 1);
+  R.c = progIndex(p, R.chapters);
   $('#shelf').classList.remove('active');
   $('#reader').classList.add('active');
   document.body.classList.remove('menu-on');
@@ -1034,6 +1104,7 @@ async function openBook(id) {
   if (!LS.get('swipeHint', false)) { LS.set('swipeHint', true); setTimeout(() => toast(flowScroll() ? '小提示：读到章末继续往下滚，会接着读下一章' : '小提示：左右滑动可以换章', 3000), 600); }
 }
 function closeBook() {
+  ttsStop();
   saveProgress();
   R.book = null;
   closeToc(); closePanel();
@@ -1072,7 +1143,7 @@ scroller.addEventListener('touchcancel', () => { swipe = null; }, { passive: tru
 
 // 点按：左三分之一上翻，右三分之一下翻，中间呼出菜单
 scroller.addEventListener('click', (e) => {
-  if (e.target.closest('button')) return;
+  if (e.target.closest('button') || Date.now() - noteAt < 800) return;
   if (document.body.classList.contains('panel-open')) { closePanel(); return; }
   if (document.body.classList.contains('menu-on')) { document.body.classList.remove('menu-on'); return; }
   const x = e.clientX / window.innerWidth;
@@ -1196,10 +1267,30 @@ $('#btnReadMore').onclick = async () => {
   }
 };
 
-/* ---------- 目录 ---------- */
+/* ---------- 目录抽屉：目录 / 书签 / 笔记 / 搜索 ---------- */
+let tocTab = 'toc';
+const chapIndex = (t) => R.chapters.findIndex((c) => c.t === t);
 function openToc() {
   $('#tocBook').textContent = R.book.title;
   saveProgress();
+  tocTab = 'toc';
+  renderTocTab();
+  document.body.classList.add('toc-open');
+  jumpToc();
+}
+function renderTocTab() {
+  const n = { marks: getMarks().length, notes: getNotes().length };
+  $$('#tocTabs button').forEach((b) => {
+    b.classList.toggle('on', b.dataset.tab === tocTab);
+    b.querySelector('i').textContent = n[b.dataset.tab] || '';
+  });
+  $('#tocJump').hidden = tocTab !== 'toc';
+  $('#tocFind').hidden = tocTab !== 'find';
+  const bar = $('#tocBar'); bar.hidden = true; bar.innerHTML = '';
+  ({ toc: renderTocList, marks: renderMarks, notes: renderNotes, find: renderFind })[tocTab]();
+  if (tocTab !== 'toc') $('#tocList').scrollTop = 0;
+}
+function renderTocList() {
   const pos = getPos(R.book.id) || {};
   let html = '', vol = null;
   R.chapters.forEach((ch, i) => {
@@ -1213,22 +1304,318 @@ function openToc() {
     html += `<li data-i="${i}" class="${cls}${upd}"><span class="tt">${esc(ch.t)}</span>${tag ? `<span class="tp${full ? '' : ' part'}">${tag}</span>` : ''}</li>`;
   });
   $('#tocList').innerHTML = html;
-  document.body.classList.add('toc-open');
-  jumpToc();
+}
+
+/* 书签：marks:<书> = [{ t 章名, r 这章的几成, q 那里的一句话, at }] */
+const getMarks = () => (R.book ? LS.get('marks:' + R.book.id, []) : []);
+function topText() { // 屏幕上方那一段的开头，给书签当提示
+  const y = scroller.getBoundingClientRect().top + scroller.clientHeight * 0.3;
+  for (const dy of [0, 40, -40, 90]) {
+    const el = document.elementFromPoint(innerWidth / 2, y + dy);
+    const p = el && el.closest('#content p, #content h2');
+    if (p) return p.textContent.slice(0, 40);
+  }
+  return '';
+}
+function addMark() {
+  const ch = R.chapters[R.c], r = curRatio(), list = getMarks();
+  if (list.some((m) => m.t === ch.t && Math.abs(m.r - r) < 0.02)) { toast('这里已经有书签了'); return; }
+  list.push({ t: ch.t, r: Math.round(r * 1000) / 1000, q: topText(), at: Date.now() });
+  LS.set('marks:' + R.book.id, list);
+  toast('已加书签，在目录的「书签」里');
+}
+function renderMarks() {
+  const list = getMarks().map((m, i) => ({ ...m, i, ci: chapIndex(m.t) })).sort((x, y) => (x.ci - y.ci) || (x.r - y.r));
+  $('#tocList').innerHTML = list.length ? list.map((m) => `<li class="item" data-mark="${m.i}">
+      <div class="it"><b>${esc(m.t)}</b><span>${Math.round(m.r * 100)}%</span></div>${m.q ? `<div class="iq">${esc(m.q)}…</div>` : ''}
+      <button class="idel" data-del-mark="1">删除</button></li>`).join('')
+    : '<li class="tocempty">还没有书签。看书时点屏幕中间，再点右上角的 ☆ 就能加一个。</li>';
+}
+
+/* 笔记：notes:<书> = [{ t 章名, q 那一段开头 50 个字, k 这样的段落在这章里第几次出现, n 写的话（可以空，只做记号）, ctx 短句的上一段, at }] */
+const getNotes = () => (R.book ? LS.get('notes:' + R.book.id, []) : []);
+const saveNotes = (list) => LS.set('notes:' + R.book.id, list);
+const paraKey = (text) => text.slice(0, 50);
+const noteId = (q, k) => q + '\u0001' + (k || 0);
+// 同一章里一模一样的段落（比如好几句「好。」），靠「第几次出现」分开
+function paraNth(p) {
+  const q = paraKey(p.textContent);
+  let n = 0;
+  for (let x = p.previousElementSibling; x; x = x.previousElementSibling) if (x.tagName === 'P' && paraKey(x.textContent) === q) n++;
+  return n;
+}
+// 有笔记的段落旁边画一道
+function markNoted() {
+  const by = {};
+  for (const n of getNotes()) (by[n.t] = by[n.t] || new Set()).add(noteId(n.q, n.k));
+  for (const sec of secs()) {
+    const set = by[(R.chapters[+sec.dataset.i] || {}).t], seen = {};
+    sec.querySelectorAll('p').forEach((p) => {
+      const q = paraKey(p.textContent), k = seen[q] = (seen[q] === undefined ? 0 : seen[q] + 1);
+      p.classList.toggle('noted', !!set && set.has(noteId(q, k)));
+    });
+  }
+}
+function openNote(p) {
+  const ch = R.chapters[+p.closest('.chap').dataset.i], text = p.textContent, q = paraKey(text), k = paraNth(p);
+  const same = (n) => n.t === ch.t && n.q === q && (n.k || 0) === k;
+  const prev = p.previousElementSibling;
+  const ctx = q.length < 15 && prev && prev.tagName === 'P' ? prev.textContent.slice(0, 30) : ''; // 短句带上一段，方便在原稿里找
+  const old = getNotes().find(same);
+  $('#noteQuote').textContent = text.length > 80 ? text.slice(0, 80) + '…' : text;
+  $('#noteInput').value = old ? old.n : '';
+  $('#noteDel').hidden = !old;
+  document.body.classList.add('note-open');
+  const close = () => { document.body.classList.remove('note-open'); $('#noteInput').blur(); };
+  const early = () => Date.now() - noteAt < 700; // 长按后手指刚抬起的那一下，可能正好落在按钮上：不算
+  $('#noteCancel').onclick = () => { if (!early()) close(); };
+  $('#noteDel').onclick = () => { if (early()) return; saveNotes(getNotes().filter((n) => !same(n))); close(); markNoted(); toast('笔记删掉了'); };
+  $('#noteOk').onclick = () => {
+    if (early()) return;
+    const n = $('#noteInput').value.trim();
+    saveNotes([...getNotes().filter((x) => !same(x)), { t: ch.t, q, k, n, ctx, at: old ? old.at : Date.now() }]);
+    close(); markNoted(); toast(n ? '记下了' : '做了记号');
+  };
+}
+// 长按一段话 = 记一笔
+let noteT = null, noteAt = 0, noteFrom = null;
+$('#content').addEventListener('touchstart', (e) => {
+  clearTimeout(noteT);
+  const p = e.touches.length === 1 && e.target.closest('#content p:not(.sep)');
+  if (!p) return;
+  noteFrom = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+  noteT = setTimeout(() => { noteAt = Date.now(); swipe = null; if (navigator.vibrate) navigator.vibrate(10); openNote(p); }, 550);
+}, { passive: true });
+$('#content').addEventListener('touchmove', (e) => {
+  const t = e.touches[0];
+  if (!noteFrom || Math.abs(t.clientX - noteFrom.x) > 8 || Math.abs(t.clientY - noteFrom.y) > 8) clearTimeout(noteT);
+}, { passive: true });
+['touchend', 'touchcancel'].forEach((t) => $('#content').addEventListener(t, () => clearTimeout(noteT), { passive: true }));
+$('#content').addEventListener('contextmenu', (e) => { // 电脑上：右键
+  const p = e.target.closest('#content p:not(.sep)'); if (!p) return;
+  e.preventDefault();
+  if (Date.now() - noteAt > 800) { noteAt = Date.now(); openNote(p); }
+});
+const notesSorted = () => getNotes().map((n) => ({ ...n, ci: chapIndex(n.t) })).sort((x, y) => (x.ci - y.ci) || (x.at - y.at));
+function renderNotes() {
+  const list = notesSorted(), bar = $('#tocBar');
+  if (list.length) { bar.hidden = false; bar.innerHTML = `<span>${list.length} 条</span><button id="notesCopy">复制全部</button><button id="notesClear">清空</button>`; }
+  $('#tocList').innerHTML = list.length ? list.map((n) => `<li class="item" data-note-t="${esc(n.t)}" data-note-q="${esc(n.q)}" data-note-k="${n.k || 0}">
+      <div class="it"><b>${esc(n.t)}</b></div><div class="iq">${esc(n.q)}${n.q.length >= 50 ? '…' : ''}</div>${n.n ? `<div class="in">${esc(n.n)}</div>` : ''}
+      <button class="idel" data-del-note="1">删除</button></li>`).join('')
+    : '<li class="tocempty">还没有笔记。看书时长按一段话就能记一笔（错字、想改的地方）；记完到这里点「复制全部」，在电脑上粘贴给 Claude 照着改。</li>';
+}
+function notesText() {
+  const list = notesSorted();
+  let out = `《${R.book.title}》阅读笔记（${list.length} 条）\n`, last = null;
+  for (const n of list) {
+    if (n.t !== last) { last = n.t; out += `\n【${n.t}】\n`; }
+    out += `原文：「${n.q}${n.q.length >= 50 ? '…' : ''}」${n.ctx ? `（上一段：「${n.ctx}${n.ctx.length >= 30 ? '…' : ''}」）` : ''}\n笔记：${n.n || '（只做了记号）'}\n\n`;
+  }
+  return out.trim() + '\n';
+}
+async function copyNotes() {
+  const text = notesText(), n = getNotes().length;
+  try { await navigator.clipboard.writeText(text); toast(`已复制 ${n} 条，到电脑上粘贴就行`, 3000); }
+  catch { await shareFile(`${R.book.title}_笔记.txt`, text, 'text/plain'); }
+}
+
+/* 搜索：在整本书里找一个词，一段算一处 */
+let findQ = '', findHits = [], findBook = null, findT = null;
+function runFind(q) {
+  findQ = q.trim(); findHits = []; findBook = R.book.id;
+  if (findQ) {
+    const needle = findQ.toLowerCase();
+    R.chapters.forEach((ch, ci) => {
+      let nth = 0;
+      for (const raw of ch.x.split('\n')) {
+        const line = raw.trim();
+        const k = line ? line.toLowerCase().indexOf(needle) : -1;
+        if (k < 0) continue;
+        const a = Math.max(0, k - 14), e = k + findQ.length;
+        findHits.push({ ci, nth: nth++, pre: line.slice(a, k), hit: line.slice(k, e), post: line.slice(e, e + 30), more: a > 0 });
+      }
+    });
+  }
+  if (tocTab === 'find') renderTocTab();
+}
+function renderFind() {
+  if (findBook !== R.book.id) { findQ = ''; findHits = []; }
+  const inp = $('#findInput'), bar = $('#tocBar');
+  if (document.activeElement !== inp) inp.value = findQ;
+  if (findQ) {
+    bar.hidden = false;
+    bar.innerHTML = `<span>${findHits.length ? `找到 ${findHits.length} 处，在 ${new Set(findHits.map((h) => h.ci)).size} 章里` : '没找到'}</span>`;
+  }
+  $('#tocList').innerHTML = !findQ ? '<li class="tocempty">输入人名、地名或一句话，在整本书里找。</li>'
+    : findHits.slice(0, 300).map((h, i) => `<li class="item hitrow" data-hit="${i}"><div class="it"><b>${esc(R.chapters[h.ci].t)}</b></div>
+      <div class="iq">${h.more ? '…' : ''}${esc(h.pre)}<mark>${esc(h.hit)}</mark>${esc(h.post)}</div></li>`).join('')
+      + (findHits.length > 300 ? '<li class="tocempty">只列出前 300 处，把词写得具体一点试试。</li>' : '');
+}
+$('#findInput').addEventListener('input', (e) => { if (e.isComposing) return; clearTimeout(findT); findT = setTimeout(() => runFind(e.target.value), 250); });
+$('#findInput').addEventListener('compositionend', (e) => runFind(e.target.value));
+$('#findInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(findT); runFind(e.target.value); e.target.blur(); } });
+
+// 跳到某一章里的某一段，闪一下。pick：从这一章的段落里挑出要的那段
+function focusPara(ci, pick) {
+  const sec = secEl(ci);
+  const p = sec && pick([...sec.querySelectorAll('p')]);
+  if (!p) return;
+  scroller.scrollTop = Math.max(0, p.offsetTop - scroller.clientHeight * 0.25);
+  p.classList.add('hit'); setTimeout(() => p.classList.remove('hit'), 2600);
 }
 // 只滚目录自己，不用 scrollIntoView（它会连带整个页面一起滚，iPhone 上会让目录栏画不出来）
 function jumpToc() {
   const ol = $('#tocList'), cur = $('#tocList .cur');
   if (cur) ol.scrollTop = Math.max(0, cur.offsetTop - ol.clientHeight / 2 + cur.offsetHeight / 2);
 }
-function closeToc() { document.body.classList.remove('toc-open'); }
-$('#btnToc').onclick = openToc;
+function closeToc() { document.body.classList.remove('toc-open'); $('#findInput').blur(); }
+$('#btnToc').onclick = () => openToc();
+$('#btnMark').onclick = addMark;
 $('#tocJump').onclick = jumpToc;
 $('#tocMask').onclick = closeToc;
-$('#tocList').onclick = (e) => {
-  const li = e.target.closest('li[data-i]'); if (!li) return;
-  closeToc(); document.body.classList.remove('menu-on'); goChapter(+li.dataset.i);
+$('#tocTabs').onclick = (e) => {
+  const b = e.target.closest('[data-tab]'); if (!b) return;
+  tocTab = b.dataset.tab; renderTocTab();
+  if (tocTab === 'toc') jumpToc();
+  if (tocTab === 'find') $('#findInput').focus();
 };
+$('#tocBar').onclick = async (e) => {
+  if (e.target.id === 'notesCopy') copyNotes();
+  if (e.target.id === 'notesClear' && await sheet(`清空这本书的 ${getNotes().length} 条笔记？`, [{ label: '清空', value: 1, danger: true }])) { saveNotes([]); renderTocTab(); markNoted(); }
+};
+$('#tocList').onclick = (e) => {
+  const li = e.target.closest('li'); if (!li) return;
+  if (e.target.closest('[data-del-mark]')) { const l = getMarks(); l.splice(+li.dataset.mark, 1); LS.set('marks:' + R.book.id, l); renderTocTab(); return; }
+  const nt = li.dataset.noteT, nq = li.dataset.noteQ, nk = +li.dataset.noteK || 0;
+  if (e.target.closest('[data-del-note]')) { saveNotes(getNotes().filter((n) => !(n.t === nt && n.q === nq && (n.k || 0) === nk))); renderTocTab(); markNoted(); return; }
+  const go = (ci, ratio, pick) => {
+    if (ci < 0) { toast('这一章已经不在了'); return; }
+    closeToc(); document.body.classList.remove('menu-on');
+    goChapter(ci, ratio);
+    if (pick) requestAnimationFrame(() => focusPara(ci, pick));
+  };
+  if (li.dataset.i != null) go(+li.dataset.i);
+  else if (li.dataset.mark != null) { const m = getMarks()[+li.dataset.mark]; go(chapIndex(m.t), m.r); }
+  else if (nt != null) go(chapIndex(nt), 0, (ps) => { const m = ps.filter((x) => paraKey(x.textContent) === nq); return m[nk] || m[0]; });
+  else if (li.dataset.hit != null) {
+    const h = findHits[+li.dataset.hit], low = h.hit.toLowerCase();
+    go(h.ci, 0, (ps) => { const m = ps.filter((x) => x.textContent.toLowerCase().includes(low)); return m[h.nth] || m[0]; });
+  }
+};
+
+/* ---------- 听书 ----------
+   用手机自带的朗读，一段一段读：读到哪段哪段变色，读完一章接着读下一章。 */
+const synth = window.speechSynthesis || null;
+const TTS = { on: false, paused: false, ses: 0, ci: 0, pi: 0, auto: false, lock: null, u: null };
+const RATES = [0.8, 1, 1.2, 1.5, 1.8];
+const zhVoices = () => (synth ? synth.getVoices().filter((v) => /^(zh|yue)/i.test(v.lang)) : []);
+const voiceKind = (v) => (/HK|yue/i.test(v.lang) ? '粤语' : /TW/i.test(v.lang) ? '台湾国语' : '普通话');
+function ttsVoice() {
+  const vs = zhVoices();
+  return vs.find((v) => v.voiceURI === settings.ttsVoice) || vs.find((v) => /zh[-_]CN/i.test(v.lang)) || vs[0] || null;
+}
+const ttsEls = () => { const sec = secEl(TTS.ci); return sec ? [...sec.querySelectorAll('h2, p:not(.sep)')] : []; };
+const ttsUnmark = () => $$('#content .speaking').forEach((p) => p.classList.remove('speaking'));
+const ttsFirstVisible = () => { const top = scroller.scrollTop + 10; return Math.max(0, ttsEls().findIndex((p) => p.offsetTop + p.offsetHeight > top)); };
+function ttsShow() {
+  $('#ttsBar').hidden = !TTS.on;
+  $('#ttsPlay').textContent = TTS.paused ? '继续' : '暂停';
+  $('#ttsRate').textContent = (settings.ttsRate || 1).toFixed(1) + '×';
+  $('#tTts b').textContent = TTS.on ? '■' : '▶';
+  $('#tTtsTxt').textContent = TTS.on ? '停止' : '听书';
+}
+async function ttsLock() { // 朗读时不让屏幕自己熄掉（熄屏后 iPhone 会把朗读停掉）
+  try {
+    if (navigator.wakeLock && !TTS.lock) { TTS.lock = await navigator.wakeLock.request('screen'); TTS.lock.addEventListener('release', () => { TTS.lock = null; }); }
+  } catch (e) { /* 不支持就算了 */ }
+}
+function ttsStart() {
+  if (!synth || !window.SpeechSynthesisUtterance) { toast('这台设备不支持朗读'); return; }
+  document.body.classList.remove('menu-on');
+  TTS.on = true; TTS.paused = false; TTS.ci = R.c;
+  TTS.pi = ttsFirstVisible(); // 从屏幕上看到的第一段读起
+  ttsShow(); ttsLock(); ttsSpeak();
+}
+function ttsSpeak() {
+  if (!TTS.on || TTS.paused) return;
+  let els = ttsEls();
+  if (!els.length) { TTS.auto = true; goChapter(TTS.ci, 0); TTS.auto = false; els = ttsEls(); TTS.pi = 0; } // 这一章不在画面上了：先画出来
+  if (TTS.pi >= els.length) { // 这一章读完了
+    recordPos(TTS.ci, 1); // 听完一章 = 读完一章
+    if (TTS.ci >= R.chapters.length - 1) { ttsStop(); toast('这本书读完了'); return; }
+    TTS.ci++; TTS.pi = 0;
+    if (!secEl(TTS.ci)) { TTS.auto = true; goChapter(TTS.ci, 0); TTS.auto = false; }
+    els = ttsEls();
+  }
+  const el = els[TTS.pi];
+  if (!el) { ttsStop(); return; }
+  ttsUnmark(); el.classList.add('speaking');
+  const top = Math.max(0, el.offsetTop - scroller.clientHeight * 0.3);
+  if (Math.abs(scroller.scrollTop - top) > 4) scroller.scrollTo({ top, behavior: 'smooth' });
+  R.moved = true; // 听过也算读过，进度照记
+  const u = new SpeechSynthesisUtterance(el.textContent);
+  const v = ttsVoice();
+  if (v) { u.voice = v; u.lang = v.lang; } else u.lang = 'zh-CN';
+  u.rate = settings.ttsRate || 1;
+  const ses = ++TTS.ses;
+  u.onend = () => { if (ses !== TTS.ses || !TTS.on || TTS.paused) return; TTS.pi++; ttsSpeak(); };
+  u.onerror = (e) => {
+    if (ses !== TTS.ses || !TTS.on || e.error === 'interrupted' || e.error === 'canceled') return;
+    ttsStop(); toast('朗读出错了，再点一次「听书」试试');
+  };
+  TTS.u = u; // 留着引用，不然有的浏览器会把它回收掉，收不到「读完了」
+  synth.speak(u);
+}
+function ttsRestart(d = 0) { // 重新从某一段读：0 这一段，-1 上一段，1 下一段
+  TTS.ses++; synth.cancel();
+  TTS.pi = Math.max(0, TTS.pi + d); TTS.paused = false;
+  ttsShow(); setTimeout(ttsSpeak, 80);
+}
+function ttsToggle() {
+  if (TTS.paused) { ttsRestart(0); return; }
+  TTS.paused = true; TTS.ses++; synth.cancel(); ttsShow();
+}
+function ttsFollow(ci) { // 听书时自己换了章
+  TTS.ses++; synth.cancel(); TTS.ci = ci; TTS.pi = 0; ttsUnmark();
+  requestAnimationFrame(() => { TTS.pi = ttsFirstVisible(); setTimeout(ttsSpeak, 80); });
+}
+function ttsStop() {
+  if (!TTS.on) return;
+  TTS.on = false; TTS.paused = false; TTS.ses++;
+  try { synth.cancel(); } catch (e) { /* 没在读 */ }
+  ttsUnmark(); ttsShow();
+  try { if (TTS.lock) TTS.lock.release(); } catch (e) { /* 已经放开了 */ }
+  TTS.lock = null;
+}
+async function ttsPickVoice() {
+  const vs = zhVoices();
+  if (!vs.length) { toast('没找到中文声音。到 iPhone「设置 → 辅助功能 → 朗读内容 → 声音」里下载一个', 4500); return; }
+  const cur = ttsVoice();
+  const v = await sheet('用哪个声音读', vs.slice(0, 14).map((x) => ({ label: `${x === cur ? '✓ ' : ''}${voiceKind(x)} · ${x.name}`, value: x.voiceURI })));
+  if (!v) return;
+  settings.ttsVoice = v; saveSettings();
+  if (TTS.on) ttsRestart(0);
+}
+$('#tTts').onclick = () => (TTS.on ? ttsStop() : ttsStart());
+$('#ttsPlay').onclick = ttsToggle;
+$('#ttsPrev').onclick = () => ttsRestart(-1);
+$('#ttsNext').onclick = () => ttsRestart(1);
+$('#ttsRate').onclick = () => {
+  settings.ttsRate = RATES[(RATES.indexOf(settings.ttsRate || 1) + 1) % RATES.length]; saveSettings(); ttsShow();
+  if (TTS.on && !TTS.paused) ttsRestart(0);
+};
+$('#ttsVoice').onclick = ttsPickVoice;
+$('#ttsStop').onclick = ttsStop;
+if (synth) {
+  synth.getVoices(); // 有的浏览器要先问一次，声音才会准备好
+  window.addEventListener('pagehide', () => { try { synth.cancel(); } catch (e) { /* 没在读 */ } });
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !TTS.on || TTS.paused) return;
+  ttsLock();
+  if (!synth.speaking) { TTS.ses++; setTimeout(ttsSpeak, 300); } // 回到书房时朗读要是被系统停了，从这一段接着读
+});
 
 if ('serviceWorker' in navigator) {
   let reloaded = false;
