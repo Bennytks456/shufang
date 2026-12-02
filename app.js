@@ -250,7 +250,7 @@ async function saveBook(meta, chapters) {
   await DB.put('books', meta);
 }
 
-const VERSION = '15.6.4'; // 大功能升第一位，小改动升第二位，小修补升第三位
+const VERSION = '15.6.5'; // 大功能升第一位，小改动升第二位，小修补升第三位
 
 // 每本「我的书」的同步开关：true 同步，false 不同步，没记录 = 新书，还没决定
 const choices = () => LS.get('syncChoice', {});
@@ -403,13 +403,6 @@ async function aesOpen(k, iv, data) {
   try { return await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, k.aes, data); }
   catch { throw new Error('密钥不对'); }
 }
-// 整包（旧格式）
-async function decryptLib(buf, key) {
-  const u8 = new Uint8Array(buf);
-  if (String.fromCharCode(...u8.subarray(0, 3)) !== 'SF1') throw new Error('书包格式不对');
-  const k = await getKeys(key, u8.slice(3, 19));
-  return JSON.parse(await gunzipText(await aesOpen(k, u8.subarray(19, 31), u8.subarray(31))));
-}
 // 按章：目录
 async function fetchIdx(key, v) {
   const r = await fetch(DATA + 'idx.bin?' + v, { cache: 'no-store' });
@@ -439,7 +432,7 @@ async function pool(items, n, fn) {
 
 // 自动同步最多 20 分钟一次（关掉重开也算）；点「同步」按钮不受限制
 const AUTO_SYNC_MS = 20 * 60000;
-let syncing = false, lastLib = null, pendingPick = false;
+let syncing = false, pendingPick = false;
 async function cloudSync(manual, pick = true) {
   const key = LS.get('syncKey', '');
   if (!key) { if (manual) askKey(); return; }
@@ -450,19 +443,7 @@ async function cloudSync(manual, pick = true) {
     const ver = await (await fetch(DATA + 'ver.json?' + Date.now(), { cache: 'no-store' })).json();
     LS.set('lastAutoSync', Date.now()); // 连得上才算一次；没网的话下次打开再试
     if (ver.v === LS.get('cloudVer')) { if (manual && pick) toast('书都是最新的', 1500); return; }
-    let lib = null;
-    if (ver.s === 2) {
-      try { lib = await syncByChapter(key, ver.v, btn); }
-      catch (e) { if (e.message === '密钥不对') throw e; console.warn('按章同步失败，改用整包', e); }
-    }
-    if (!lib) {
-      btn.textContent = '同步中…';
-      const buf = await (await fetch(DATA + 'lib.bin?' + ver.v, { cache: 'no-store' })).arrayBuffer();
-      lib = await decryptLib(buf, key);
-      for (const b of lib.books) if (!('cover' in b)) b.cover = null; // 整包里没封面 = 电脑上没放封面
-      LS.set('cloudBooks', lib.books.map((b) => ({ key: b.key, title: b.title, count: b.chapters.length })));
-    }
-    lastLib = lib;
+    const lib = await syncByChapter(key, ver.v, btn); // 只下载改过的章（电脑已经不再上传整包）
     const n = await importLibrary(lib, true);
     LS.set('cloudVer', ver.v);
     const fresh = LS.get('cloudBooks', []).filter((b) => !(b.key in choices()));
