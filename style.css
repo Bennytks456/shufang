@@ -308,8 +308,8 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .toc li.item .idel { position: absolute; right: 8px; top: 8px; padding: 6px 8px; font-size: 12px; color: var(--sub); }
 .toc li.tocempty { color: var(--sub); font-size: 14px; line-height: 1.7; border-bottom: 0; padding: 24px 18px; }
 .icon-btn.mark { font-size: 21px; }
-/* 正文：长按记笔记，所以不让系统弹出选字；有笔记的段、搜到的段 */
-.content { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+/* 正文：长按选字是手机自己的（拷贝、查询、搜索网页）；有笔记的段、搜到的段 */
+.content { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
 .content p.noted { border-left: 3px solid var(--accent); padding-left: 9px; margin-left: -12px; }
 .content p.hit { animation: hitflash 2.6s ease; border-radius: 4px; }
 @keyframes hitflash { 0%, 55% { background: rgba(214, 120, 60, .28); } 100% { background: transparent; } }
@@ -331,3 +331,11 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .ttsbar #ttsStop { flex: 0 0 38px; color: var(--sub); }
 .content .speaking { background: rgba(214, 120, 60, .2); border-radius: 4px; }
 .sheet-list { max-height: 62vh; overflow-y: auto; }
+
+/* V16.1：选中文字后屏幕下方的两个小按钮；记过的字下面的波浪线 */
+.selbar { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(var(--sb) + 138px); z-index: 4; display: flex; gap: 6px;
+  padding: 6px; border-radius: 24px; background: var(--panel); box-shadow: 0 2px 14px rgba(0,0,0,.24); }
+.selbar button { padding: 9px 16px; border-radius: 18px; font-size: 15px; color: var(--accent); white-space: nowrap; }
+.selbar #selNote { background: var(--accent); color: #fff; }
+.content u.ns { text-decoration: underline wavy var(--accent); text-underline-offset: 4px; }
+.toc li.item .iedit { position: absolute; right: 8px; top: 36px; padding: 6px 8px; font-size: 12px; color: var(--accent); }

@@ -250,7 +250,7 @@ async function saveBook(meta, chapters) {
   await DB.put('books', meta);
 }
 
-const VERSION = '16.0.0'; // 大功能升第一位，小改动升第二位，小修补升第三位
+const VERSION = '16.1.0'; // 大功能升第一位，小改动升第二位，小修补升第三位
 
 // 每本「我的书」的同步开关：true 同步，false 不同步，没记录 = 新书，还没决定
 const choices = () => LS.get('syncChoice', {});
@@ -1129,7 +1129,7 @@ scroller.addEventListener('touchend', (e) => {
   const t = e.changedTouches[0];
   const dx = t.clientX - swipe.x, dy = t.clientY - swipe.y, dt = Date.now() - swipe.at;
   swipe = null;
-  const busy = ['menu-on', 'panel-open', 'toc-open', 'sheet-open'].some((c) => document.body.classList.contains(c));
+  const busy = selActive() || ['menu-on', 'panel-open', 'toc-open', 'sheet-open', 'note-open'].some((c) => document.body.classList.contains(c));
   if (busy || flowScroll() || dt > 700 || Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
   const next = dx < 0;
   const to = R.c + (next ? 1 : -1);
@@ -1143,7 +1143,8 @@ scroller.addEventListener('touchcancel', () => { swipe = null; }, { passive: tru
 
 // 点按：左三分之一上翻，右三分之一下翻，中间呼出菜单
 scroller.addEventListener('click', (e) => {
-  if (e.target.closest('button') || Date.now() - noteAt < 800) return;
+  if (e.target.closest('button')) return;
+  if (selActive()) { const sel = document.getSelection(); if (sel) sel.removeAllRanges(); return; }
   if (document.body.classList.contains('panel-open')) { closePanel(); return; }
   if (document.body.classList.contains('menu-on')) { document.body.classList.remove('menu-on'); return; }
   const x = e.clientX / window.innerWidth;
@@ -1332,11 +1333,14 @@ function renderMarks() {
     : '<li class="tocempty">还没有书签。看书时点屏幕中间，再点右上角的 ☆ 就能加一个。</li>';
 }
 
-/* 笔记：notes:<书> = [{ t 章名, q 那一段开头 50 个字, k 这样的段落在这章里第几次出现, n 写的话（可以空，只做记号）, ctx 短句的上一段, at }] */
+/* 笔记：notes:<书> = [{ t 章名, q 那一段开头 50 个字, k 这样的段落在这章里第几次出现, s 选中的那几个字（空 = 整段）,
+                          n 写的话（可以空，只做记号）, ctx 短句的上一段, at }]
+   长按选字交给手机自己（拷贝、查询、搜索网页都在系统菜单里）；选中之后屏幕下方出现「记一笔」「在书里搜」。 */
 const getNotes = () => (R.book ? LS.get('notes:' + R.book.id, []) : []);
 const saveNotes = (list) => LS.set('notes:' + R.book.id, list);
 const paraKey = (text) => text.slice(0, 50);
 const noteId = (q, k) => q + '\u0001' + (k || 0);
+const sameNote = (x, y) => x.t === y.t && x.q === y.q && (x.k || 0) === (y.k || 0) && (x.s || '') === (y.s || '');
 // 同一章里一模一样的段落（比如好几句「好。」），靠「第几次出现」分开
 function paraNth(p) {
   const q = paraKey(p.textContent);
@@ -1344,73 +1348,98 @@ function paraNth(p) {
   for (let x = p.previousElementSibling; x; x = x.previousElementSibling) if (x.tagName === 'P' && paraKey(x.textContent) === q) n++;
   return n;
 }
-// 有笔记的段落旁边画一道
+// 有笔记的段落旁边画一道；记过的那几个字下面画波浪线
 function markNoted() {
   const by = {};
-  for (const n of getNotes()) (by[n.t] = by[n.t] || new Set()).add(noteId(n.q, n.k));
+  for (const n of getNotes()) {
+    const m = (by[n.t] = by[n.t] || new Map()), id = noteId(n.q, n.k);
+    m.set(id, [...(m.get(id) || []), n.s || '']);
+  }
   for (const sec of secs()) {
-    const set = by[(R.chapters[+sec.dataset.i] || {}).t], seen = {};
+    const map = by[(R.chapters[+sec.dataset.i] || {}).t], seen = {};
     sec.querySelectorAll('p').forEach((p) => {
-      const q = paraKey(p.textContent), k = seen[q] = (seen[q] === undefined ? 0 : seen[q] + 1);
-      p.classList.toggle('noted', !!set && set.has(noteId(q, k)));
+      const text = p.textContent, q = paraKey(text), k = seen[q] = (seen[q] === undefined ? 0 : seen[q] + 1);
+      const sels = map && map.get(noteId(q, k));
+      p.classList.toggle('noted', !!sels);
+      const spans = [];
+      for (const x of sels || []) { const i = x ? text.indexOf(x) : -1; if (i >= 0) spans.push([i, i + x.length]); }
+      if (!spans.length && !p.querySelector('u.ns')) return; // 这段不用动
+      spans.sort((x, y) => x[0] - y[0]);
+      let html = '', at = 0;
+      for (const [from, to] of spans) { if (from < at) continue; html += esc(text.slice(at, from)) + '<u class="ns">' + esc(text.slice(from, to)) + '</u>'; at = to; }
+      p.innerHTML = html + esc(text.slice(at));
     });
   }
 }
-function openNote(p) {
-  const ch = R.chapters[+p.closest('.chap').dataset.i], text = p.textContent, q = paraKey(text), k = paraNth(p);
-  const same = (n) => n.t === ch.t && n.q === q && (n.k || 0) === k;
-  const prev = p.previousElementSibling;
-  const ctx = q.length < 15 && prev && prev.tagName === 'P' ? prev.textContent.slice(0, 30) : ''; // 短句带上一段，方便在原稿里找
-  const old = getNotes().find(same);
-  $('#noteQuote').textContent = text.length > 80 ? text.slice(0, 80) + '…' : text;
+// info：{ t, q, k, s, ctx, show }，show 是对话框里引用的那句
+function openNote(info) {
+  const old = getNotes().find((n) => sameNote(n, info));
+  $('#noteQuote').textContent = info.show.length > 80 ? info.show.slice(0, 80) + '…' : info.show;
   $('#noteInput').value = old ? old.n : '';
   $('#noteDel').hidden = !old;
   document.body.classList.add('note-open');
   const close = () => { document.body.classList.remove('note-open'); $('#noteInput').blur(); };
-  const early = () => Date.now() - noteAt < 700; // 长按后手指刚抬起的那一下，可能正好落在按钮上：不算
-  $('#noteCancel').onclick = () => { if (!early()) close(); };
-  $('#noteDel').onclick = () => { if (early()) return; saveNotes(getNotes().filter((n) => !same(n))); close(); markNoted(); toast('笔记删掉了'); };
+  const refresh = () => { markNoted(); if (document.body.classList.contains('toc-open')) renderTocTab(); };
+  $('#noteCancel').onclick = close;
+  $('#noteDel').onclick = () => { saveNotes(getNotes().filter((n) => !sameNote(n, info))); close(); refresh(); toast('笔记删掉了'); };
   $('#noteOk').onclick = () => {
-    if (early()) return;
     const n = $('#noteInput').value.trim();
-    saveNotes([...getNotes().filter((x) => !same(x)), { t: ch.t, q, k, n, ctx, at: old ? old.at : Date.now() }]);
-    close(); markNoted(); toast(n ? '记下了' : '做了记号');
+    saveNotes([...getNotes().filter((x) => !sameNote(x, info)),
+      { t: info.t, q: info.q, k: info.k || 0, s: info.s || '', n, ctx: info.ctx || '', at: old ? old.at : Date.now() }]);
+    close(); refresh(); toast(n ? '记下了' : '做了记号');
   };
 }
-// 长按一段话 = 记一笔
-let noteT = null, noteAt = 0, noteFrom = null;
-$('#content').addEventListener('touchstart', (e) => {
-  clearTimeout(noteT);
-  const p = e.touches.length === 1 && e.target.closest('#content p:not(.sep)');
-  if (!p) return;
-  noteFrom = { x: e.touches[0].clientX, y: e.touches[0].clientY };
-  noteT = setTimeout(() => { noteAt = Date.now(); swipe = null; if (navigator.vibrate) navigator.vibrate(10); openNote(p); }, 550);
-}, { passive: true });
-$('#content').addEventListener('touchmove', (e) => {
-  const t = e.touches[0];
-  if (!noteFrom || Math.abs(t.clientX - noteFrom.x) > 8 || Math.abs(t.clientY - noteFrom.y) > 8) clearTimeout(noteT);
-}, { passive: true });
-['touchend', 'touchcancel'].forEach((t) => $('#content').addEventListener(t, () => clearTimeout(noteT), { passive: true }));
-$('#content').addEventListener('contextmenu', (e) => { // 电脑上：右键
-  const p = e.target.closest('#content p:not(.sep)'); if (!p) return;
-  e.preventDefault();
-  if (Date.now() - noteAt > 800) { noteAt = Date.now(); openNote(p); }
+function noteFromSelection(sel) { // sel：{ p 段落, text 选中的字 }
+  const p = sel.p, full = p.textContent, q = paraKey(full), prev = p.previousElementSibling;
+  const picked = sel.text.length >= full.length * 0.9 ? '' : sel.text.slice(0, 120); // 差不多选了整段，就当整段
+  openNote({ t: R.chapters[+p.closest('.chap').dataset.i].t, q, k: paraNth(p), s: picked,
+    ctx: q.length < 15 && prev && prev.tagName === 'P' ? prev.textContent.slice(0, 30) : '', show: picked || full }); // 短句带上一段，方便在原稿里找
+}
+// 选中正文里的字：屏幕下方出现两个小按钮
+let selInfo = null, selLast = null, selGoneAt = 0, selHideT = null;
+document.addEventListener('selectionchange', () => {
+  const sel = document.getSelection();
+  let info = null;
+  if (R.book && sel && !sel.isCollapsed && sel.rangeCount) {
+    const node = sel.getRangeAt(0).startContainer, el = node.nodeType === 1 ? node : node.parentElement;
+    const p = el && el.closest('#content p:not(.sep)');
+    const text = sel.toString().replace(/\s+/g, ' ').trim();
+    if (p && text) info = { p, text };
+  }
+  if (selInfo && !info) selGoneAt = Date.now();
+  selInfo = info;
+  if (info) selLast = info;
+  clearTimeout(selHideT);
+  if (info) $('#selBar').hidden = false;
+  else selHideT = setTimeout(() => { $('#selBar').hidden = true; }, 400); // 晚一点收：点按钮的那一下，系统可能先把选中取消掉
 });
-const notesSorted = () => getNotes().map((n) => ({ ...n, ci: chapIndex(n.t) })).sort((x, y) => (x.ci - y.ci) || (x.at - y.at));
+const selActive = () => !!selInfo || Date.now() - selGoneAt < 500; // 正选着字，或刚点了一下取消选中
+function takeSel() {
+  const v = selInfo || (Date.now() - selGoneAt < 900 ? selLast : null);
+  const sel = document.getSelection(); if (sel) sel.removeAllRanges();
+  clearTimeout(selHideT); $('#selBar').hidden = true;
+  return v && v.p.isConnected ? v : null;
+}
+$('#selNote').onclick = () => { const v = takeSel(); if (v) noteFromSelection(v); };
+$('#selFind').onclick = () => { const v = takeSel(); if (!v) return; openToc(); tocTab = 'find'; runFind(v.text.slice(0, 30)); };
+
+const notesSorted = () => getNotes().map((n, i) => ({ ...n, i, ci: chapIndex(n.t) })).sort((x, y) => (x.ci - y.ci) || (x.at - y.at));
 function renderNotes() {
   const list = notesSorted(), bar = $('#tocBar');
   if (list.length) { bar.hidden = false; bar.innerHTML = `<span>${list.length} 条</span><button id="notesCopy">复制全部</button><button id="notesClear">清空</button>`; }
-  $('#tocList').innerHTML = list.length ? list.map((n) => `<li class="item" data-note-t="${esc(n.t)}" data-note-q="${esc(n.q)}" data-note-k="${n.k || 0}">
-      <div class="it"><b>${esc(n.t)}</b></div><div class="iq">${esc(n.q)}${n.q.length >= 50 ? '…' : ''}</div>${n.n ? `<div class="in">${esc(n.n)}</div>` : ''}
-      <button class="idel" data-del-note="1">删除</button></li>`).join('')
-    : '<li class="tocempty">还没有笔记。看书时长按一段话就能记一笔（错字、想改的地方）；记完到这里点「复制全部」，在电脑上粘贴给 Claude 照着改。</li>';
+  $('#tocList').innerHTML = list.length ? list.map((n) => `<li class="item" data-note="${n.i}">
+      <div class="it"><b>${esc(n.t)}</b></div>${n.s ? `<div class="iq"><mark>${esc(n.s)}</mark></div>` : ''}
+      <div class="iq">${esc(n.q)}${n.q.length >= 50 ? '…' : ''}</div>${n.n ? `<div class="in">${esc(n.n)}</div>` : ''}
+      <button class="idel" data-del-note="1">删除</button><button class="iedit" data-edit-note="1">改</button></li>`).join('')
+    : '<li class="tocempty">还没有笔记。看书时长按选中几个字，点屏幕下方的「记一笔」（错字、想改的地方）；记完到这里点「复制全部」，在电脑上粘贴给 Claude 照着改。</li>';
 }
 function notesText() {
   const list = notesSorted();
   let out = `《${R.book.title}》阅读笔记（${list.length} 条）\n`, last = null;
   for (const n of list) {
     if (n.t !== last) { last = n.t; out += `\n【${n.t}】\n`; }
-    out += `原文：「${n.q}${n.q.length >= 50 ? '…' : ''}」${n.ctx ? `（上一段：「${n.ctx}${n.ctx.length >= 30 ? '…' : ''}」）` : ''}\n笔记：${n.n || '（只做了记号）'}\n\n`;
+    out += `原文：「${n.q}${n.q.length >= 50 ? '…' : ''}」${n.ctx ? `（上一段：「${n.ctx}${n.ctx.length >= 30 ? '…' : ''}」）` : ''}\n`
+      + (n.s ? `选中：「${n.s}」\n` : '') + `笔记：${n.n || '（只做了记号）'}\n\n`;
   }
   return out.trim() + '\n';
 }
@@ -1487,8 +1516,9 @@ $('#tocBar').onclick = async (e) => {
 $('#tocList').onclick = (e) => {
   const li = e.target.closest('li'); if (!li) return;
   if (e.target.closest('[data-del-mark]')) { const l = getMarks(); l.splice(+li.dataset.mark, 1); LS.set('marks:' + R.book.id, l); renderTocTab(); return; }
-  const nt = li.dataset.noteT, nq = li.dataset.noteQ, nk = +li.dataset.noteK || 0;
-  if (e.target.closest('[data-del-note]')) { saveNotes(getNotes().filter((n) => !(n.t === nt && n.q === nq && (n.k || 0) === nk))); renderTocTab(); markNoted(); return; }
+  const note = li.dataset.note != null ? getNotes()[+li.dataset.note] : null;
+  if (note && e.target.closest('[data-del-note]')) { const l = getNotes(); l.splice(+li.dataset.note, 1); saveNotes(l); renderTocTab(); markNoted(); return; }
+  if (note && e.target.closest('[data-edit-note]')) { openNote({ ...note, show: note.s || note.q }); return; }
   const go = (ci, ratio, pick) => {
     if (ci < 0) { toast('这一章已经不在了'); return; }
     closeToc(); document.body.classList.remove('menu-on');
@@ -1497,7 +1527,7 @@ $('#tocList').onclick = (e) => {
   };
   if (li.dataset.i != null) go(+li.dataset.i);
   else if (li.dataset.mark != null) { const m = getMarks()[+li.dataset.mark]; go(chapIndex(m.t), m.r); }
-  else if (nt != null) go(chapIndex(nt), 0, (ps) => { const m = ps.filter((x) => paraKey(x.textContent) === nq); return m[nk] || m[0]; });
+  else if (note) go(chapIndex(note.t), 0, (ps) => { const m = ps.filter((x) => paraKey(x.textContent) === note.q); return m[note.k || 0] || m[0]; });
   else if (li.dataset.hit != null) {
     const h = findHits[+li.dataset.hit], low = h.hit.toLowerCase();
     go(h.ci, 0, (ps) => { const m = ps.filter((x) => x.textContent.toLowerCase().includes(low)); return m[h.nth] || m[0]; });
