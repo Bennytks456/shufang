@@ -16,6 +16,7 @@ OUT = Path(__file__).resolve().parent.parent / "library.json"
 SKIP = {"Claude"}
 EXCLUDE_FILE = Path(__file__).resolve().parent.parent / "不同步的书.txt"
 IDS_FILE = Path.home() / ".shufang" / "书的编号.json"
+EXTRA_FILE = Path.home() / ".shufang" / "另外同步的文件夹.txt"
 
 
 def excluded():
@@ -80,12 +81,40 @@ def vol_title(d):
     return re.sub(r"[_\s]+", " ", d.name).strip()
 
 
+def extra_folders():
+    """桌面以外也要同步的书（比如整本重写后搬进「不读，保留」的旧版）：
+    ~/.shufang/另外同步的文件夹.txt，一行一个文件夹的完整路径，# 开头是说明"""
+    try:
+        lines = EXTRA_FILE.read_text("utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        line = line.strip()
+        if line and not line.startswith("#"):
+            p = Path(line).expanduser()
+            if p.is_dir():
+                out.append(p)
+    return out
+
+
+def book_dirs():
+    """所有算一本书的文件夹：桌面上的，加上另外点名的"""
+    ex = excluded()
+    dirs = [d for d in sorted(DESKTOP.iterdir())
+            if d.is_dir() and not d.name.startswith(".") and d.name not in SKIP and not is_excluded(d.name, ex)]
+    names = {d.name for d in dirs}
+    for d in extra_folders():
+        if d.name not in names:   # 编号是按文件夹名查的，同名的只认桌面上那本
+            dirs.append(d)
+            names.add(d.name)
+    return dirs
+
+
 def scan():
     """[(书文件夹, [(卷文件夹, 章节文件), ...]), ...]"""
-    out, ex = [], excluded()
-    for book in sorted(DESKTOP.iterdir()):
-        if not book.is_dir() or book.name.startswith(".") or book.name in SKIP or is_excluded(book.name, ex):
-            continue
+    out = []
+    for book in book_dirs():
         files = []
         vols = [d for d in book.iterdir() if d.is_dir() and not d.name.startswith(".")]
         for vol in sorted(vols, key=vol_key):

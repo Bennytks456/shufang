@@ -163,10 +163,10 @@ def pull_notes(key):
 
 
 def folders_by_key():
-    """每本书的编号 → 桌面上的文件夹"""
+    """每本书的编号 → 它的文件夹（桌面上的，加上另外点名的）"""
     by_inode = exp.load_ids()["by_inode"]
     out = {}
-    for d in exp.DESKTOP.iterdir():
+    for d in [*exp.DESKTOP.iterdir(), *exp.extra_folders()]:
         if d.is_dir() and not d.name.startswith(".") and d.name not in exp.SKIP:
             out[by_inode.get(str(d.stat().st_ino), d.name)] = d
     return out
@@ -251,6 +251,8 @@ def digest_of(books, aliases, excluded, inbox):
     """这次要传的内容的指纹，只看文件修改时间和大小，不读文件。跟上次一样就不用传。"""
     sig = []
     for book, bid, items in books:
+        if not items:
+            continue   # 这本书这次一章都不传（头一章还在写）：等于还没有它，不用为它白传一次
         rows = [[it["k"], it["prev"]["m"], it["prev"]["s"]] if it["prev"]
                 else [it["k"], it["st"].st_mtime_ns, it["st"].st_size] for it in items]
         sig.append([bid, book.name, exp.cover_stamp(book), rows])

@@ -27,7 +27,7 @@ def main():
     if "--no-push" in sys.argv:
         print(f"已准备 V{v}（没推送）"); return
     subprocess.run([*GIT, "add", "-A"], cwd=ROOT, check=True)
-    msg = f"V{v}：{note}\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+    msg = f"V{v}：{note}\n\nCo-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
     subprocess.run([*GIT, "commit", "-q", "-m", msg], cwd=ROOT, check=True)
     subprocess.run([*GIT, "push", "-q"], cwd=ROOT, check=True)
     print(f"已发布 V{v}：{note}")

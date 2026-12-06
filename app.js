@@ -250,7 +250,7 @@ async function saveBook(meta, chapters) {
   await DB.put('books', meta);
 }
 
-const VERSION = '16.2.0'; // 大功能升第一位，小改动升第二位，小修补升第三位
+const VERSION = '16.2.1'; // 大功能升第一位，小改动升第二位，小修补升第三位
 
 // 每本「我的书」的同步开关：true 同步，false 不同步，没记录 = 新书，还没决定
 const choices = () => LS.get('syncChoice', {});
@@ -307,11 +307,15 @@ async function importLibrary(lib, cloud) {
     if (same) continue;
     const added = old ? b.chapters.length - old.count : 0;
     // 红点按章名记（删章、插章都不会错位）。标的是：新加的章，和读过（哪怕一点）之后又改过的章
-    let upd = [], diffs = !old, oc = [];
+    let upd = [], diffs = !old, oc = [], rewritten = false;
     if (old) {
       oc = ((await DB.get('content', id)) || {}).chapters || [];
-      const p = progOf(id), pos = getPos(id);
       const now = new Set(b.chapters.map((c) => c.t)), had = new Set(oc.map((c) => c.t));
+      // 整本重写：旧的章名、旧的正文一个都不剩。手机上当成从头开始的书
+      const texts = new Set(oc.map((c) => c.x));
+      rewritten = oc.length > 0 && b.chapters.length > 0 && !b.chapters.some((c) => had.has(c.t) || texts.has(c.x));
+      if (rewritten) resetReading(id, b.chapters[0].t);
+      const p = progOf(id), pos = getPos(id);
       const set = new Set(updTitles(old.upd, oc).filter((t) => now.has(t)));
       const oldBy = new Map(oc.map((c) => [c.t, c])); // 按章名对照，中间插章、删章不会让后面的章都算「改过」
       if (oc.length !== b.chapters.length || oc.some((c, i) => c.t !== b.chapters[i].t)) diffs = true;
@@ -325,7 +329,7 @@ async function importLibrary(lib, cloud) {
       upd = [...set];
       markUnread(id, upd);
     }
-    const meta = { id, title: b.title, source: 'pc', size, h: b.h, upd, addedAt: old ? old.addedAt : Date.now(),
+    const meta = { id, title: b.title, source: 'pc', size, h: b.h, upd, j: 1, addedAt: old ? old.addedAt : Date.now(),
       newAt: diffs ? Date.now() : (old && (old.newAt || old.updatedAt)) || Date.now() }; // newAt：内容上次有变化的时间，给书架「最近更新」排序用
     await saveBook(meta, b.chapters);
     const coverChanged = await syncPcCover(id, b.cover, b.coverId);
@@ -340,11 +344,12 @@ async function importLibrary(lib, cloud) {
       R.chapters = b.chapters; R.book = meta;
       let ni = b.chapters.findIndex((c) => c.t === curT);
       if (ni < 0) ni = Math.min(R.c, b.chapters.length - 1);
-      if (diffs) { R.c = ni; renderChapter(ratio); R.moved = moved; if (TTS.on) TTS.ci = ni; }
+      if (rewritten) { ttsStop(); resetReading(id, b.chapters[0].t); R.c = 0; renderChapter(0); R.moved = false; } // 正在看的旧版没了：回到新版第一章开头
+      else if (diffs) { R.c = ni; renderChapter(ratio); R.moved = moved; if (TTS.on) TTS.ci = ni; }
     }
     if (old && old.title !== b.title) changed.push(`《${old.title}》改名为《${b.title}》`);
     if (!diffs) { if (coverChanged && old) changed.push(`《${b.title}》换了封面`); continue; } // 内容一样：只提示封面、改名
-    changed.push(old ? (added > 0 ? `《${b.title}》+${added} 章` : `《${b.title}》有改动`) : `新书《${b.title}》`);
+    changed.push(!old ? `新书《${b.title}》` : rewritten ? `《${b.title}》整本换成了新版，从第一章看起` : added > 0 ? `《${b.title}》+${added} 章` : `《${b.title}》有改动`);
   }
   // 电脑上设为「不同步」的书：从书架移除，阅读进度留着
   for (const k of lib.excluded || []) {
@@ -1002,6 +1007,29 @@ async function fixDots() {
     markUnread(b.id, titles);
   }
   LS.set('dotFix1', true);
+}
+
+/* 一本书在电脑上整本重写了：手机上的阅读记录都指着已经不存在的章。
+   进度回到第一章开头（留着上次读的时间，书在书架上的位置不变）、「读过哪些章」和书签清空；笔记是用户写的字，不替他删 */
+function resetReading(id, firstTitle) {
+  const p = progOf(id);
+  if (p) LS.set('prog:' + id, { c: 0, t: firstTitle, r: 0, at: p.at || Date.now() });
+  if (getPos(id)) LS.set('pos:' + id, {});
+  localStorage.removeItem('marks:' + id);
+}
+// V16.2.1 补救：换成新版的那次同步如果是旧版 APP 做的，进度没清。
+// 每本书查一次（查过的记 j）：读过的章有 3 章以上、却一章都不在书里了，就照整本重写处理
+async function fixStale() {
+  for (const b of await DB.all('books')) {
+    if (b.source !== 'pc' || b.j) continue;
+    const chapters = ((await DB.get('content', b.id)) || {}).chapters || [];
+    const pos = getPos(b.id), p = progOf(b.id);
+    if (pos && p && chapters.length) {
+      const has = new Set(chapters.map((c) => c.t)), keys = Object.keys(pos);
+      if (keys.length >= 3 && !keys.some((t) => has.has(t)) && !(p.t && has.has(p.t))) resetReading(b.id, chapters[0].t);
+    }
+    b.j = 1; await DB.put('books', b);
+  }
 }
 
 async function clearUpd(book, idx) {
@@ -1817,7 +1845,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) saveP
 applySettings();
 renderShelf();
 updateSyncBtn();
-migrateChoices().then(fixDots).then(() => { renderShelf(); cloudSync(false); });
+migrateChoices().then(fixDots).then(fixStale).then(() => { renderShelf(); cloudSync(false); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { cloudSync(false); checkUpdate(false); } });
 setInterval(() => { if (!document.hidden) { cloudSync(false); pushNotes(); } }, 60000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) pushNotes(); });
