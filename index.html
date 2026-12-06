@@ -11,7 +11,7 @@
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="icon-192.png">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="style.css?v=16.1.0">
+<link rel="stylesheet" href="style.css?v=16.2.0">
 <title>书房</title>
 </head>
 <body>
@@ -136,6 +136,15 @@
   </div>
 </div>
 
+<div id="tokDlg" class="tokdlg">
+  <div class="keybox">
+    <div class="keytitle">笔记自动送到电脑</div>
+    <div class="keysub">贴上你在 GitHub 建的令牌（github_pat_ 开头）。贴一次就行：以后你记的笔记会自动加密送到电脑，写书的会话自己会去读。</div>
+    <input id="tokInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="github_pat_…">
+    <div class="keybtns"><button id="tokCancel">取消</button><button id="tokOff" class="danger" hidden>关掉</button><button id="tokOk" class="ok">好</button></div>
+  </div>
+</div>
+
 <div id="pickDlg" class="pickdlg">
   <div class="keybox">
     <div class="keytitle">同步哪些书</div>
@@ -150,7 +159,7 @@
 <div id="warm" class="overlay"></div>
 <div id="dim" class="overlay"></div>
 
-<script src="zip.js?v=16.1.0"></script>
-<script src="app.js?v=16.1.0"></script>
+<script src="zip.js?v=16.2.0"></script>
+<script src="app.js?v=16.2.0"></script>
 </body>
 </html>

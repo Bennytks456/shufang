@@ -250,7 +250,7 @@ async function saveBook(meta, chapters) {
   await DB.put('books', meta);
 }
 
-const VERSION = '16.1.0'; // 大功能升第一位，小改动升第二位，小修补升第三位
+const VERSION = '16.2.0'; // 大功能升第一位，小改动升第二位，小修补升第三位
 
 // 每本「我的书」的同步开关：true 同步，false 不同步，没记录 = 新书，还没决定
 const choices = () => LS.get('syncChoice', {});
@@ -402,7 +402,7 @@ function getKeys(key, salt) {
     const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(normKey(key)), 'PBKDF2', false, ['deriveBits']);
     const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 200000, hash: 'SHA-256' }, base, 256);
     return {
-      aes: await crypto.subtle.importKey('raw', bits, { name: 'AES-GCM' }, false, ['decrypt']),
+      aes: await crypto.subtle.importKey('raw', bits, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']),
       mac: await crypto.subtle.importKey('raw', bits, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']),
     };
   })().catch((e) => { keyCache.delete(id); throw e; }));
@@ -422,6 +422,7 @@ async function fetchIdx(key, v) {
   if (!r.ok) throw new Error('no-idx');
   const u8 = new Uint8Array(await r.arrayBuffer());
   if (String.fromCharCode(...u8.subarray(0, 3)) !== 'SF2') throw new Error('no-idx');
+  LS.set('salt2', Array.from(u8.slice(3, 19), (b) => b.toString(16).padStart(2, '0')).join('')); // 送笔记时用同一把钥匙，不用再算一遍
   const k = await getKeys(key, u8.slice(3, 19));
   return { idx: JSON.parse(await gunzipText(await aesOpen(k, u8.subarray(19, 31), u8.subarray(31)))), k };
 }
@@ -462,6 +463,7 @@ async function cloudSync(manual, pick = true) {
     const fresh = LS.get('cloudBooks', []).filter((b) => !(b.key in choices()));
     if (manual && !n && !fresh.length && pick) toast('书都是最新的', 1500);
     if (!R.book) renderShelf();
+    else if (document.body.classList.contains('toc-open') && tocTab === 'notes') renderTocTab();
     if (fresh.length && pick) { if (R.book) pendingPick = true; else openPick(); }
   } catch (e) {
     console.warn(e);
@@ -474,6 +476,7 @@ $('#btnSync').onclick = () => cloudSync(true);
 async function syncByChapter(key, v, btn) {
   const { idx, k } = await fetchIdx(key, v);
   await applyAliases(idx.aliases);
+  if (idx.inbox) LS.set('inboxAck', idx.inbox); // 电脑收到了哪一版笔记、哪些处理过了
   LS.set('cloudBooks', idx.books.map((b) => ({ key: b.key, title: b.title, count: b.chapters.length })));
   const ch = choices();
   const todo = [], need = new Set();
@@ -762,6 +765,7 @@ async function restoreBackup(data) {
   for (const c of data.covers || []) await DB.put('covers', c);
   for (const [k, v] of Object.entries(data.ls || {})) localStorage.setItem(k, v);
   Object.assign(settings, DEFAULTS, LS.get('settings', {})); applySettings();
+  notesChanged();
   LS.set('cloudVer', ''); // 下次同步重新对一遍
   toast(`已恢复 ${n} 本书和阅读进度`, 3000);
 }
@@ -820,12 +824,14 @@ $('#btnManage').onclick = async () => {
   if (hasKey) items.push({ label: '选择同步哪些书', value: 'pick' });
   items.push({ label: hasKey ? '同步密钥（已设置）' : '设置同步密钥', value: 'key' });
   items.push({ label: `书架排列：${SORTS[shelfSort()]}`, value: 'sort' });
+  if (hasKey) items.push({ label: ghToken() ? '笔记自动送到电脑（已开）' : '笔记自动送到电脑', value: 'tok' });
   items.push({ label: '完整备份（书、进度、笔记、封面）', value: 'all' });
   items.push({ label: `检查更新（现在是 V${VERSION}）`, value: 'update' });
   const act = await sheet(`书架 · V${VERSION}`, items);
   if (act === 'update') checkUpdate(true);
   if (act === 'all') exportAll();
   if (act === 'sort') chooseSort();
+  if (act === 'tok') askToken();
   if (act === 'edit') setManaging(true);
   if (act === 'key') askKey();
   if (act === 'pick') openPick();
@@ -1337,7 +1343,7 @@ function renderMarks() {
                           n 写的话（可以空，只做记号）, ctx 短句的上一段, at }]
    长按选字交给手机自己（拷贝、查询、搜索网页都在系统菜单里）；选中之后屏幕下方出现「记一笔」「在书里搜」。 */
 const getNotes = () => (R.book ? LS.get('notes:' + R.book.id, []) : []);
-const saveNotes = (list) => LS.set('notes:' + R.book.id, list);
+const saveNotes = (list) => { LS.set('notes:' + R.book.id, list); notesChanged(); };
 const paraKey = (text) => text.slice(0, 50);
 const noteId = (q, k) => q + '\u0001' + (k || 0);
 const sameNote = (x, y) => x.t === y.t && x.q === y.q && (x.k || 0) === (y.k || 0) && (x.s || '') === (y.s || '');
@@ -1426,12 +1432,122 @@ $('#selFind').onclick = () => { const v = takeSel(); if (!v) return; openToc(); 
 const notesSorted = () => getNotes().map((n, i) => ({ ...n, i, ci: chapIndex(n.t) })).sort((x, y) => (x.ci - y.ci) || (x.at - y.at));
 function renderNotes() {
   const list = notesSorted(), bar = $('#tocBar');
-  if (list.length) { bar.hidden = false; bar.innerHTML = `<span>${list.length} 条</span><button id="notesCopy">复制全部</button><button id="notesClear">清空</button>`; }
+  const handled = ((LS.get('inboxAck', {}) || {}).handled || {})[R.book.id.slice(3)] || {}; // 电脑上已经处理过的
+  if (list.length || ghToken()) {
+    bar.hidden = false;
+    bar.innerHTML = `<span>${list.length} 条</span>${list.length ? '<button id="notesCopy">复制全部</button><button id="notesClear">清空</button>' : ''}`
+      + (R.book.source !== 'pc' ? '' : ghToken() ? `<i id="notesState">${esc(notesStateText())}</i>` : '<i id="notesState" class="setup">想让电脑自动收到这些笔记？点这里设置</i>');
+  }
   $('#tocList').innerHTML = list.length ? list.map((n) => `<li class="item" data-note="${n.i}">
       <div class="it"><b>${esc(n.t)}</b></div>${n.s ? `<div class="iq"><mark>${esc(n.s)}</mark></div>` : ''}
       <div class="iq">${esc(n.q)}${n.q.length >= 50 ? '…' : ''}</div>${n.n ? `<div class="in">${esc(n.n)}</div>` : ''}
+      ${handled[noteUid(n)] ? `<div class="ih">✓ 电脑上处理了：${esc(handled[noteUid(n)])}</div>` : ''}
       <button class="idel" data-del-note="1">删除</button><button class="iedit" data-edit-note="1">改</button></li>`).join('')
-    : '<li class="tocempty">还没有笔记。看书时长按选中几个字，点屏幕下方的「记一笔」（错字、想改的地方）；记完到这里点「复制全部」，在电脑上粘贴给 Claude 照着改。</li>';
+    : `<li class="tocempty">还没有笔记。看书时长按选中几个字，点屏幕下方的「记一笔」（错字、矛盾、想改的地方）。${ghToken() ? '记下的笔记会自动送到电脑，写书的会话自己会去读。' : '记完到这里点「复制全部」，在电脑上粘贴给 Claude 照着改。'}</li>`;
+}
+
+/* 笔记自动送到电脑：加密后放到 GitHub 上「书房数据」仓库的 inbox 分支，电脑定时来取，写进那本书的文件夹。
+   要一个只能写这一个仓库的 GitHub 令牌（管理 → 笔记自动送到电脑）。令牌只存在这台手机上，不进备份。 */
+const GH_REPO = (location.hostname.endsWith('.github.io') ? location.hostname.split('.')[0] : 'Bennytks456') + '/shufang-data';
+const ghToken = () => LS.get('ghToken', '');
+const gh = (path, opt = {}) => fetch('https://api.github.com/repos/' + GH_REPO + path, { ...opt, cache: 'no-store',
+  headers: { Authorization: 'Bearer ' + ghToken(), Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } });
+// 每条笔记的编号。改了内容就算新的一条，电脑上「处理过」的记号不会错安到改过的笔记上
+function noteUid(n) {
+  const str = [n.t, n.q, n.k || 0, n.s || '', n.n || ''].join('\u0001');
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
+  return (n.at || 0).toString(36).slice(-5).padStart(5, '0') + h.toString(36).padStart(7, '0').slice(-5);
+}
+function notesPayload() { // 所有「我的书」的笔记；清空了的书也带上，电脑那边才知道清空了
+  const books = {}, titles = Object.fromEntries(LS.get('cloudBooks', []).map((b) => [b.key, b.title]));
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (!k.startsWith('notes:pc:')) continue;
+    const key = k.slice(9);
+    books[key] = { title: titles[key] || key, notes: LS.get(k, []).map((n) => ({ id: noteUid(n), t: n.t, q: n.q, k: n.k || 0, s: n.s || '', n: n.n || '', ctx: n.ctx || '', at: n.at || 0 }))
+      .sort((x, y) => x.t.localeCompare(y.t, 'zh-Hans-CN', { numeric: true }) || x.at - y.at) };
+  }
+  return { v: 1, at: Date.now(), books };
+}
+async function sealNotes(obj) { // "SN1" + 盐(16) + iv(12) + 密文
+  const hex = LS.get('salt2', '');
+  const salt = hex ? Uint8Array.from(hex.match(/../g), (x) => parseInt(x, 16)) : crypto.getRandomValues(new Uint8Array(16));
+  const k = await getKeys(LS.get('syncKey', ''), salt), iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k.aes, new TextEncoder().encode(JSON.stringify(obj))));
+  const out = new Uint8Array(31 + ct.length);
+  out.set([83, 78, 49]); out.set(salt, 3); out.set(iv, 19); out.set(ct, 31);
+  let bin = '';
+  for (let i = 0; i < out.length; i += 0x8000) bin += String.fromCharCode(...out.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+let notesT = null, notesBusy = false;
+function notesStateText() {
+  if (notesBusy) return '正在送到电脑…';
+  if (LS.get('notesErr', '')) return '没送出去：' + LS.get('notesErr', '');
+  if (LS.get('notesDirty', false)) return '马上自动送到电脑';
+  const sent = LS.get('notesSent', 0), got = (LS.get('inboxAck', {}) || {}).at || 0;
+  return !sent ? '会自动送到电脑' : got >= sent ? '电脑已经收到' : '已送出，等电脑来取（最多几分钟）';
+}
+function notesState() { const el = $('#notesState'); if (el && ghToken()) el.textContent = notesStateText(); }
+function notesChanged() { // 笔记有变化：过 3 秒自动送（连着记几条只送一次）
+  LS.set('notesRev', LS.get('notesRev', 0) + 1); LS.set('notesDirty', true);
+  clearTimeout(notesT); notesT = setTimeout(pushNotes, 3000);
+  notesState();
+}
+async function pushNotes() {
+  if (notesBusy || !ghToken() || !LS.get('syncKey', '') || !LS.get('notesDirty', false)) return;
+  notesBusy = true; notesState();
+  const rev = LS.get('notesRev', 0);
+  try {
+    const payload = notesPayload();
+    const body = { message: 'notes', branch: 'inbox', content: await sealNotes(payload) };
+    for (let i = 0; ; i++) {
+      const cur = await gh('/contents/notes.bin?ref=inbox');
+      if (cur.status === 401) throw new Error('令牌不对，或者过期了');
+      if (cur.ok) body.sha = (await cur.json()).sha; else delete body.sha;
+      const r = await gh('/contents/notes.bin', { method: 'PUT', body: JSON.stringify(body) });
+      if (r.ok) break;
+      if (r.status === 401) throw new Error('令牌不对，或者过期了');
+      if (r.status === 403 || r.status === 404) throw new Error('令牌没有写「书房数据」仓库的权限');
+      if ((r.status !== 409 && r.status !== 422) || i >= 1) throw new Error('GitHub 没收下（' + r.status + '）'); // 409：刚好撞上别的写入，重拿一次再写
+    }
+    LS.set('notesSent', payload.at); LS.set('notesErr', '');
+    if (LS.get('notesRev', 0) === rev) LS.set('notesDirty', false); // 送的过程中又记了新的：留着，下面再送一次
+  } catch (e) {
+    LS.set('notesErr', e instanceof TypeError ? '没连上网，稍后自动再试' : e.message);
+  } finally {
+    notesBusy = false; notesState();
+    if (!LS.get('notesErr', '') && LS.get('notesDirty', false)) { clearTimeout(notesT); notesT = setTimeout(pushNotes, 1500); }
+  }
+}
+function askToken() {
+  const inp = $('#tokInput');
+  inp.value = ''; inp.placeholder = ghToken() ? '已经设好了；要换就贴新的令牌' : 'github_pat_…';
+  $('#tokOff').hidden = !ghToken();
+  document.body.classList.add('tok-open');
+  const close = () => { document.body.classList.remove('tok-open'); inp.blur(); };
+  $('#tokCancel').onclick = close;
+  $('#tokOff').onclick = () => { localStorage.removeItem('ghToken'); close(); toast('关掉了，笔记不再自动送到电脑'); if (R.book && tocTab === 'notes') renderTocTab(); };
+  $('#tokOk').onclick = async () => {
+    const t = inp.value.trim(), old = ghToken();
+    if (!t) { close(); return; }
+    toast('正在检查令牌…', 8000);
+    LS.set('ghToken', t);
+    const undo = () => { if (old) LS.set('ghToken', old); else localStorage.removeItem('ghToken'); };
+    try {
+      const r = await gh('/branches/inbox');
+      if (r.status === 401) { undo(); toast('这个令牌不对，或者已经过期', 4500); return; }
+      if (!r.ok) { undo(); toast('这个令牌碰不到「书房数据」仓库。建的时候要选中 shufang-data', 5000); return; }
+    } catch (e) { undo(); toast('没连上网，等一下再试', 3500); return; }
+    close();
+    LS.set('notesErr', ''); LS.set('notesDirty', true);
+    await pushNotes();
+    const err = LS.get('notesErr', '');
+    if (err) { undo(); toast('令牌能读不能写：' + err + '。建的时候 Contents 要选 Read and write', 6000); }
+    else toast('设好了，以后笔记会自动送到电脑', 3500);
+    if (R.book && tocTab === 'notes') renderTocTab();
+  };
 }
 function notesText() {
   const list = notesSorted();
@@ -1510,6 +1626,7 @@ $('#tocTabs').onclick = (e) => {
   if (tocTab === 'find') $('#findInput').focus();
 };
 $('#tocBar').onclick = async (e) => {
+  if (e.target.id === 'notesState') { if (!ghToken()) askToken(); else if (LS.get('notesErr', '')) { LS.set('notesErr', ''); pushNotes(); } return; }
   if (e.target.id === 'notesCopy') copyNotes();
   if (e.target.id === 'notesClear' && await sheet(`清空这本书的 ${getNotes().length} 条笔记？`, [{ label: '清空', value: 1, danger: true }])) { saveNotes([]); renderTocTab(); markNoted(); }
 };
@@ -1702,7 +1819,9 @@ renderShelf();
 updateSyncBtn();
 migrateChoices().then(fixDots).then(() => { renderShelf(); cloudSync(false); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { cloudSync(false); checkUpdate(false); } });
-setInterval(() => { if (!document.hidden) cloudSync(false); }, 60000);
+setInterval(() => { if (!document.hidden) { cloudSync(false); pushNotes(); } }, 60000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pushNotes(); });
+setTimeout(pushNotes, 2500); // 上次没送出去的笔记，打开书房时再送
 setTimeout(() => checkUpdate(false), 1500);
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {

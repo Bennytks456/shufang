@@ -18,9 +18,15 @@
   手动运行（open ~/.shufang/书房同步.app，或直接跑这个脚本）= 马上全部上传，不等。
   怎么分辨：定时任务会先放一个记号 ~/.shufang/.auto 再叫醒同步；没有记号就是手动。
 
+手机笔记（V16.2.0 起）：
+  手机把用户在书房里记的笔记加密后放到同一个仓库的 inbox 分支（notes.bin，b"SN1" + 盐 + iv + 密文）。
+  这里每次运行先去看一眼，有新的就解开，写进每本书的 .草稿/手机笔记.md，给写书的会话读。
+  会话处理完一条，在 .草稿/手机笔记_处理记录.md 里记一行「- [编号]：怎么处理的」，下次同步会回传给手机。
+
 参数：--now 马上全部上传  --auto 当成定时任务  --force 没变化也重传  --dry 只看不传
 """
 import gzip, hashlib, hmac, json, os, re, secrets, subprocess, sys, time
+import urllib.error, urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -39,6 +45,10 @@ STAMP = HOME / "上次同步.txt"
 AUTO_MARK = HOME / ".auto"
 HOLD = 10 * 60                  # 最近 10 分钟改过 = 还在写
 REMOTE = "https://github.com/Bennytks456/shufang-data.git"
+SLUG = "Bennytks456/shufang-data"
+INBOX = HOME / "收到的笔记.json"   # 手机上次送来的那一版笔记
+NOTE_FILE, DONE_FILE = "手机笔记.md", "手机笔记_处理记录.md"
+DONE_RE = re.compile(r"^\s*[-*]\s*\[?([0-9a-z]{6,16})\]?\s*[:：]\s*(.+?)\s*$")
 # 网络卡住（每秒不到 1 KB 持续 60 秒）就放弃，不会一直挂着；也不弹出要密码的提示
 GIT = ["git", "-c", "user.name=Bennytks456", "-c", "user.email=bennytks456@users.noreply.github.com",
        "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"]
@@ -116,6 +126,105 @@ def load_state():
         return None
 
 
+def fetch_inbox(sha):
+    with urllib.request.urlopen(f"https://raw.githubusercontent.com/{SLUG}/{sha}/notes.bin", timeout=30) as r:
+        return r.read()
+
+
+def open_notes(raw, key):
+    if raw[:3] != b"SN1":
+        raise ValueError("笔记包格式不对")
+    dk = hashlib.pbkdf2_hmac("sha256", norm(key).encode(), raw[3:19], 200000, 32)
+    return json.loads(AESGCM(dk).decrypt(raw[19:31], raw[31:], None))
+
+
+def pull_notes(key):
+    """看手机有没有送来新的笔记。连不上、解不开，就沿用上次收到的。"""
+    try:
+        st = json.loads(INBOX.read_text("utf-8"))
+    except Exception:
+        st = {}
+    try:
+        out = subprocess.run([*GIT, "ls-remote", REMOTE, "refs/heads/inbox"], capture_output=True, text=True, env=GIT_ENV, timeout=30).stdout.split()
+        sha = out[0] if out else ""
+        if sha and sha != st.get("sha"):
+            try:
+                data = open_notes(fetch_inbox(sha), key)
+                st = {"sha": sha, "at": data.get("at", 0), "books": data.get("books", {})}
+                log(f"收到手机笔记：{sum(len(b.get('notes') or []) for b in st['books'].values())} 条")
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+                st["sha"] = sha   # 分支在，手机还没送过笔记
+            INBOX.write_text(json.dumps(st, ensure_ascii=False), "utf-8")
+    except Exception:
+        pass
+    return st
+
+
+def folders_by_key():
+    """每本书的编号 → 桌面上的文件夹"""
+    by_inode = exp.load_ids()["by_inode"]
+    out = {}
+    for d in exp.DESKTOP.iterdir():
+        if d.is_dir() and not d.name.startswith(".") and d.name not in exp.SKIP:
+            out[by_inode.get(str(d.stat().st_ino), d.name)] = d
+    return out
+
+
+def note_lines(n):
+    q = n.get("q", "")
+    rows = [f"- 原文：「{q}{'…' if len(q) >= 50 else ''}」" + (f"（上一段：「{n['ctx']}{'…' if len(n['ctx']) >= 30 else ''}」）" if n.get("ctx") else "")]
+    if n.get("s"):
+        rows.append(f"- 选中的字：「{n['s']}」")
+    rows.append(f"- 用户写的：{n.get('n') or '（没写字，只做了记号）'}")
+    return rows
+
+
+def write_note_files(st):
+    """把手机笔记写进每本书的 .草稿/手机笔记.md。返回 {书: {笔记编号: 怎么处理的}}，回传给手机。"""
+    handled, folders = {}, folders_by_key()
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(st.get("at", 0) / 1000)) if st.get("at") else "还没有"
+    for key, b in (st.get("books") or {}).items():
+        folder, notes = folders.get(key), b.get("notes") or []
+        if not folder:
+            continue
+        path = folder / ".草稿" / NOTE_FILE
+        if not notes and not path.exists():
+            continue
+        done = {}
+        try:
+            for line in (folder / ".草稿" / DONE_FILE).read_text("utf-8").splitlines():
+                m = DONE_RE.match(line)
+                if m:
+                    done[m.group(1)] = m.group(2)
+        except OSError:
+            pass
+        todo = [n for n in notes if n["id"] not in done]
+        fin = [n for n in notes if n["id"] in done]
+        out = [f"# 手机笔记：《{folder.name.replace('_', ' ')}》", "",
+               "用户在书房 APP 里读这本书时记下的。这个文件由电脑自动生成，每次同步都会重写，**不要直接改它**。",
+               f"处理完一条，就在同一个文件夹的「{DONE_FILE}」里加一行：`- [编号]：怎么处理的`（没有这个文件就新建）。",
+               "记了以后，这一条下次同步会挪到「处理过的」，用户的手机上也会显示已处理。", "",
+               f"手机上次送来：{when}　没处理 {len(todo)} 条，处理过 {len(fin)} 条", ""]
+        if not notes:
+            out.append("现在没有笔记。")
+        if todo:
+            out += ["## 没处理的", ""]
+            for n in todo:
+                out += [f"### [{n['id']}] {n.get('t', '')}", *note_lines(n), ""]
+        if fin:
+            out += ["## 处理过的（等用户在手机上删掉）", ""]
+            for n in fin:
+                out += [f"### [{n['id']}] {n.get('t', '')}", *note_lines(n), f"- 处理：{done[n['id']]}", ""]
+            handled[key] = {n["id"]: done[n["id"]][:80] for n in fin}
+        text = "\n".join(out).rstrip() + "\n"
+        path.parent.mkdir(exist_ok=True)
+        if not path.exists() or path.read_text("utf-8") != text:
+            path.write_text(text, "utf-8")
+    return handled
+
+
 def plan(scanned, ids, state, hold):
     """每本书这次用哪些章。没变的沿用上次那一版；还在写的先不传；其余重新读。"""
     now = time.time()
@@ -138,17 +247,17 @@ def plan(scanned, ids, state, hold):
     return books, held
 
 
-def digest_of(books, aliases, excluded):
+def digest_of(books, aliases, excluded, inbox):
     """这次要传的内容的指纹，只看文件修改时间和大小，不读文件。跟上次一样就不用传。"""
     sig = []
     for book, bid, items in books:
         rows = [[it["k"], it["prev"]["m"], it["prev"]["s"]] if it["prev"]
                 else [it["k"], it["st"].st_mtime_ns, it["st"].st_size] for it in items]
         sig.append([bid, book.name, exp.cover_stamp(book), rows])
-    return hashlib.sha256(json.dumps([sig, sorted(aliases.items()), excluded], ensure_ascii=False).encode()).hexdigest()[:16]
+    return hashlib.sha256(json.dumps([sig, sorted(aliases.items()), excluded, inbox], ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
 
 
-def build(books, key, outdir, state, aliases, excluded):
+def build(books, key, outdir, state, aliases, excluded, inbox):
     """写加密的章节文件和目录。没变的章不重写；用不到的旧文件删掉。"""
     salt, dk = split_key(key)
     aes = AESGCM(dk)
@@ -204,7 +313,8 @@ def build(books, key, outdir, state, aliases, excluded):
         out.append(entry)
         stats["chapters"] += len(ents)
 
-    idx = {"format": "shufang2", "exportedAt": int(time.time()), "books": out, "excluded": excluded, "aliases": aliases}
+    idx = {"format": "shufang2", "exportedAt": int(time.time()), "books": out, "excluded": excluded, "aliases": aliases,
+           "inbox": inbox}   # 手机笔记：电脑收到的是哪一版、哪些处理过了
     (outdir / "idx.bin").write_bytes(b"SF2" + salt + enc(gzip.compress(json.dumps(idx, ensure_ascii=False).encode(), 9)))
     for path in cdir.glob("*.bin"):
         if path.name not in used:
@@ -243,14 +353,20 @@ def main():
         auto = False    # 还没有上传记录（第一次用）：全部照现在的样子传
     books, held = plan(scanned, ids, state or {}, HOLD if auto else 0)
     excluded = exp.excluded_keys()
-    digest = digest_of(books, aliases, excluded)
+    notes = pull_notes(key)
+    try:
+        inbox = {"at": notes.get("at", 0), "handled": write_note_files(notes)}
+    except Exception as e:
+        inbox = {"at": notes.get("at", 0), "handled": {}}
+        log_idle(f"手机笔记没能写进书的文件夹：{e}")
+    digest = digest_of(books, aliases, excluded, inbox)
     note = f"（{held} 章还在写，先不传）" if held else ""
     if STAMP.exists() and STAMP.read_text().strip() == digest and "--force" not in sys.argv:
         log_idle("没有变化" + note); return
     if "--dry" in sys.argv:
         log(f"试跑：读到 {len(books)} 本{note}"); return
     REPO.mkdir(parents=True, exist_ok=True)
-    new_state, out, stats = build(books, key, REPO, state or {}, aliases, excluded)
+    new_state, out, stats = build(books, key, REPO, state or {}, aliases, excluded, inbox)
     publish(digest)
     STATE.write_text(json.dumps(new_state, ensure_ascii=False), "utf-8")
     STAMP.write_text(digest)

@@ -339,3 +339,12 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .selbar #selNote { background: var(--accent); color: #fff; }
 .content u.ns { text-decoration: underline wavy var(--accent); text-underline-offset: 4px; }
 .toc li.item .iedit { position: absolute; right: 8px; top: 36px; padding: 6px 8px; font-size: 12px; color: var(--accent); }
+
+/* V16.2：笔记自动送到电脑 */
+.tokdlg { position: fixed; inset: 0; z-index: 40; background: rgba(0,0,0,.35); display: none;
+  align-items: flex-start; justify-content: center; padding-top: calc(var(--st) + 12vh); }
+.tok-open .tokdlg { display: flex; }
+.toc-bar { flex-wrap: wrap; }
+.toc-bar #notesState { flex: 1 1 100%; font-style: normal; font-size: 12px; color: var(--sub); }
+.toc-bar #notesState.setup { color: var(--accent); text-decoration: underline; }
+.toc li.item .ih { font-size: 13px; margin-top: 5px; line-height: 1.5; color: #2e8b57; }
