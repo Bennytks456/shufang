@@ -250,7 +250,7 @@ async function saveBook(meta, chapters) {
   await DB.put('books', meta);
 }
 
-const VERSION = '16.3.0'; // 大功能升第一位，小改动升第二位，小修补升第三位
+const VERSION = '16.4.0'; // 大功能升第一位，小改动升第二位，小修补升第三位
 
 // 每本「我的书」的同步开关：true 同步，false 不同步，没记录 = 新书，还没决定
 const choices = () => LS.get('syncChoice', {});
@@ -340,12 +340,18 @@ async function importLibrary(lib, cloud) {
       if (ni >= 0 && (ni !== pg.c || !pg.t)) LS.set('prog:' + id, { ...pg, c: ni, t });
     }
     if (R.book && R.book.id === id) { // 正在看这本：按章名对回当前这一章，内容有变就原地重画
-      const curT = (R.chapters[R.c] || {}).t, ratio = curRatio(), moved = R.moved;
+      const curT = (R.chapters[R.c] || {}).t, ratio = curRatio(), moved = R.moved, was = R.chapters;
+      // 屏幕上现在摆着的那几章（上下连着读时不止一章）一个字没变、位置也没变：不用重画，免得每分钟同步一次就闪一下。
+      // 摆着的是原来的最后一章、后面又多了新章，要重画，章末才会出现「下一章」
+      const shown = secs().map((el) => +el.dataset.i);
+      const untouched = shown.length > 0 && shown.every((i) => was[i] && b.chapters[i] && was[i].t === b.chapters[i].t && was[i].x === b.chapters[i].x)
+        && !(shown.includes(was.length - 1) && b.chapters.length !== was.length);
       R.chapters = b.chapters; R.book = meta;
       let ni = b.chapters.findIndex((c) => c.t === curT);
       if (ni < 0) ni = Math.min(R.c, b.chapters.length - 1);
       if (rewritten) { ttsStop(); resetReading(id, b.chapters[0].t); R.c = 0; renderChapter(0); R.moved = false; } // 正在看的旧版没了：回到新版第一章开头
-      else if (diffs) { R.c = ni; renderChapter(ratio); R.moved = moved; if (TTS.on) TTS.ci = ni; }
+      else if (diffs && !untouched) { R.c = ni; renderChapter(ratio); R.moved = moved; if (TTS.on) TTS.ci = ni; }
+      else if (diffs) { updateInfo(); if (document.body.classList.contains('toc-open')) renderTocTab(); } // 别的章变了：只更新章数和目录
     }
     if (old && old.title !== b.title) changed.push(`《${old.title}》改名为《${b.title}》`);
     if (!diffs) { if (coverChanged && old) changed.push(`《${b.title}》换了封面`); continue; } // 内容一样：只提示封面、改名
@@ -358,7 +364,8 @@ async function importLibrary(lib, cloud) {
     await DB.del('books', b.id); await DB.del('content', b.id);
     changed.push(`《${b.title}》设为不同步，已移出书架`);
   }
-  if (changed.length) toast('已同步：' + changed.join('，'), 3500);
+  const say = quietSync && R.book ? changed.filter((m) => !/有改动$|换了封面$/.test(m)) : changed;
+  if (say.length) toast('已同步：' + say.join('，'), 3500);
   else if (!cloud) toast('书都是最新的');
   return changed.length;
 }
@@ -425,18 +432,21 @@ async function aesOpen(k, iv, data) {
    快的：先问 GitHub「电脑最新传的是哪一版」（live 分支，电脑一发现文件变了就传），再直接拿那一版的文件，电脑传完马上就有；
    慢的：网页托管（main 分支），电脑最多 5 分钟才更新它一次，生效还要再等半分钟。
    快的问不到（没网、被限流）就返回 null，走慢的。贴过令牌的话带着令牌问（不容易被限流），令牌过期就不带再问一次 */
-async function liveBase() {
+async function liveBase(manual) {
+  if (!manual && Date.now() < LS.get('liveSkipUntil', 0)) return null; // 刚被限流过：自动同步先歇一会，别每分钟去碰钉子
   const heads = ghToken() ? [{ Authorization: 'Bearer ' + ghToken() }, {}] : [{}];
+  let limited = false;
   for (const h of heads) {
     const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 6000);
     try {
       const r = await fetch('https://api.github.com/repos/' + GH_REPO + '/git/ref/heads/live',
         { cache: 'no-store', signal: ctl.signal, headers: { ...h, Accept: 'application/vnd.github+json' } });
-      if (!r.ok) continue;
+      if (!r.ok) { if (r.status === 403 || r.status === 429) limited = true; continue; }
       const sha = ((await r.json()).object || {}).sha || '';
       if (/^[0-9a-f]{40}$/.test(sha)) return 'https://raw.githubusercontent.com/' + GH_REPO + '/' + sha + '/';
     } catch (e) { /* 换下一种问法 */ } finally { clearTimeout(timer); }
   }
+  if (limited) LS.set('liveSkipUntil', Date.now() + 10 * 60000);
   return null;
 }
 // 按章：目录
@@ -467,18 +477,20 @@ async function pool(items, n, fn) {
   await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) await fn(items[i++]); }));
 }
 
-// 自动同步最多 20 分钟一次（关掉重开也算）；点「同步」按钮不受限制
-const AUTO_SYNC_MS = 20 * 60000;
-let syncing = false, pendingPick = false;
+// 书房开着时每分钟自动看一次有没有新的（用户 2026-12-19 定的，之前是 20 分钟）；点「同步」按钮不受限制。
+// 定时器 60 秒跳一次，这里留一点余量，免得差零点几秒就要等到下一跳
+const AUTO_SYNC_MS = 50000;
+let syncing = false, pendingPick = false, quietSync = false;
 async function cloudSync(manual, pick = true) {
   const key = LS.get('syncKey', '');
   if (!key) { if (manual) askKey(); return; }
   if (syncing || (!manual && Date.now() - LS.get('lastAutoSync', 0) < AUTO_SYNC_MS)) return;
-  syncing = true;
-  const btn = $('#btnSync'); btn.textContent = '同步中…';
+  syncing = true; quietSync = !manual;
+  const btn = $('#btnSync');
+  if (manual) btn.textContent = '同步中…'; // 自动看的时候没有新的就不动按钮，免得每分钟闪一下
   try {
     let done = false;
-    const fast = await liveBase();
+    const fast = await liveBase(manual);
     if (fast) {
       try { await syncFrom(fast, key, manual, pick, btn); done = true; }
       catch (e) { if (e.message === '密钥不对') throw e; console.warn('快的那条路不通，改走网页托管', e); }
@@ -487,13 +499,14 @@ async function cloudSync(manual, pick = true) {
   } catch (e) {
     console.warn(e);
     if (manual || e.message === '密钥不对') toast(e.message === '密钥不对' ? '同步失败：密钥不对，在「管理」里重新填' : '同步失败，检查一下网络');
-  } finally { syncing = false; btn.textContent = '同步'; }
+  } finally { syncing = false; quietSync = false; btn.textContent = '同步'; }
 }
 async function syncFrom(base, key, manual, pick, btn) {
   const ver = await (await fetch(base + 'ver.json' + (base === DATA ? '?' + Date.now() : ''), { cache: 'no-store' })).json();
   LS.set('lastAutoSync', Date.now()); // 连得上才算一次；没网的话下次打开再试
   // 手机上已经是这一版；或者手机上的更新（上次走快的路拿过新的，这次只连得上慢的）：都不用动
   if (ver.v === LS.get('cloudVer') || (ver.at || 0) < LS.get('cloudAt', 0)) { if (manual && pick) toast('书都是最新的', 1500); return; }
+  btn.textContent = '同步中…';
   const lib = await syncByChapter(key, ver.v, btn, base); // 只下载改过的章
   const n = await importLibrary(lib, true);
   LS.set('cloudVer', ver.v); LS.set('cloudAt', ver.at || 0);
@@ -501,7 +514,14 @@ async function syncFrom(base, key, manual, pick, btn) {
   if (manual && !n && !fresh.length && pick) toast('书都是最新的', 1500);
   if (!R.book) renderShelf();
   else if (document.body.classList.contains('toc-open') && tocTab === 'notes') renderTocTab();
-  if (fresh.length && pick) { if (R.book) pendingPick = true; else openPick(); }
+  if (fresh.length && pick) {
+    // 自动同步时，问过一次、点了「以后再说」的新书不再每分钟弹出来；手动点「同步」还是会问
+    const keys = fresh.map((b) => b.key), asked = LS.get('pickAsked', []).filter((k) => keys.includes(k));
+    if (manual || keys.some((k) => !asked.includes(k))) {
+      LS.set('pickAsked', keys);
+      if (R.book) pendingPick = true; else openPick();
+    }
+  }
 }
 $('#btnSync').onclick = () => cloudSync(true);
 

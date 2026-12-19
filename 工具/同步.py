@@ -54,6 +54,7 @@ REMOTE = "https://github.com/Bennytks456/shufang-data.git"
 SLUG = "Bennytks456/shufang-data"
 INBOX = HOME / "收到的笔记.json"   # 手机上次送来的那一版笔记
 LOCK = HOME / ".锁"                # 同一时间只让一个同步在动本地仓库
+WATCH_LOCK = HOME / ".watch.lock"   # 盯着的那个程序一直占着这把锁；定时任务用 lockf 试这把锁，占着就不再叫
 MAIN_STAMP = HOME / "上次传网页.json"  # main 分支（网页托管）上次传的是哪一版、什么时候
 POLL = 2            # 盯着的时候，每几秒看一眼文件
 SETTLE = 8          # 文件一直在变，最多等这么多秒就先传
@@ -443,6 +444,12 @@ def quick_sig():
 
 def watch():
     """先整套查一次，然后盯着：文件一变就传。"""
+    HOME.mkdir(exist_ok=True)
+    holder = open(WATCH_LOCK, "a")
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)   # 进程一结束（不管怎么结束的）锁就自动放开
+    except OSError:
+        return                        # 已经有一个在盯了
     mine = [Path(__file__).resolve(), Path(__file__).resolve().parent / "导出我的书.py"]
     born = [f.stat().st_mtime for f in mine]
     start = time.time()
