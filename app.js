@@ -250,7 +250,7 @@ async function saveBook(meta, chapters) {
   await DB.put('books', meta);
 }
 
-const VERSION = '16.2.1'; // 大功能升第一位，小改动升第二位，小修补升第三位
+const VERSION = '16.3.0'; // 大功能升第一位，小改动升第二位，小修补升第三位
 
 // 每本「我的书」的同步开关：true 同步，false 不同步，没记录 = 新书，还没决定
 const choices = () => LS.get('syncChoice', {});
@@ -421,9 +421,27 @@ async function aesOpen(k, iv, data) {
   try { return await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, k.aes, data); }
   catch { throw new Error('密钥不对'); }
 }
+/* 数据从哪里拿，有两条路。
+   快的：先问 GitHub「电脑最新传的是哪一版」（live 分支，电脑一发现文件变了就传），再直接拿那一版的文件，电脑传完马上就有；
+   慢的：网页托管（main 分支），电脑最多 5 分钟才更新它一次，生效还要再等半分钟。
+   快的问不到（没网、被限流）就返回 null，走慢的。贴过令牌的话带着令牌问（不容易被限流），令牌过期就不带再问一次 */
+async function liveBase() {
+  const heads = ghToken() ? [{ Authorization: 'Bearer ' + ghToken() }, {}] : [{}];
+  for (const h of heads) {
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 6000);
+    try {
+      const r = await fetch('https://api.github.com/repos/' + GH_REPO + '/git/ref/heads/live',
+        { cache: 'no-store', signal: ctl.signal, headers: { ...h, Accept: 'application/vnd.github+json' } });
+      if (!r.ok) continue;
+      const sha = ((await r.json()).object || {}).sha || '';
+      if (/^[0-9a-f]{40}$/.test(sha)) return 'https://raw.githubusercontent.com/' + GH_REPO + '/' + sha + '/';
+    } catch (e) { /* 换下一种问法 */ } finally { clearTimeout(timer); }
+  }
+  return null;
+}
 // 按章：目录
-async function fetchIdx(key, v) {
-  const r = await fetch(DATA + 'idx.bin?' + v, { cache: 'no-store' });
+async function fetchIdx(key, v, base = DATA) {
+  const r = await fetch(base + 'idx.bin' + (base === DATA ? '?' + v : ''), { cache: 'no-store' });
   if (!r.ok) throw new Error('no-idx');
   const u8 = new Uint8Array(await r.arrayBuffer());
   if (String.fromCharCode(...u8.subarray(0, 3)) !== 'SF2') throw new Error('no-idx');
@@ -432,8 +450,8 @@ async function fetchIdx(key, v) {
   return { idx: JSON.parse(await gunzipText(await aesOpen(k, u8.subarray(19, 31), u8.subarray(31)))), k };
 }
 // 按章：一章（或一张封面）
-async function fetchPart(k, f) {
-  const r = await fetch(DATA + 'c/' + f + '.bin', { cache: 'force-cache' }); // 文件名就是内容编号，内容不会变，可以放心用缓存
+async function fetchPart(k, f, base = DATA) {
+  const r = await fetch(base + 'c/' + f + '.bin', { cache: 'force-cache' }); // 文件名就是内容编号，内容不会变，可以放心用缓存
   if (!r.ok) throw new Error('下载失败 ' + f);
   const u8 = new Uint8Array(await r.arrayBuffer());
   return gunzipText(await aesOpen(k, u8.subarray(0, 12), u8.subarray(12)));
@@ -459,27 +477,37 @@ async function cloudSync(manual, pick = true) {
   syncing = true;
   const btn = $('#btnSync'); btn.textContent = '同步中…';
   try {
-    const ver = await (await fetch(DATA + 'ver.json?' + Date.now(), { cache: 'no-store' })).json();
-    LS.set('lastAutoSync', Date.now()); // 连得上才算一次；没网的话下次打开再试
-    if (ver.v === LS.get('cloudVer')) { if (manual && pick) toast('书都是最新的', 1500); return; }
-    const lib = await syncByChapter(key, ver.v, btn); // 只下载改过的章（电脑已经不再上传整包）
-    const n = await importLibrary(lib, true);
-    LS.set('cloudVer', ver.v);
-    const fresh = LS.get('cloudBooks', []).filter((b) => !(b.key in choices()));
-    if (manual && !n && !fresh.length && pick) toast('书都是最新的', 1500);
-    if (!R.book) renderShelf();
-    else if (document.body.classList.contains('toc-open') && tocTab === 'notes') renderTocTab();
-    if (fresh.length && pick) { if (R.book) pendingPick = true; else openPick(); }
+    let done = false;
+    const fast = await liveBase();
+    if (fast) {
+      try { await syncFrom(fast, key, manual, pick, btn); done = true; }
+      catch (e) { if (e.message === '密钥不对') throw e; console.warn('快的那条路不通，改走网页托管', e); }
+    }
+    if (!done) await syncFrom(DATA, key, manual, pick, btn);
   } catch (e) {
     console.warn(e);
     if (manual || e.message === '密钥不对') toast(e.message === '密钥不对' ? '同步失败：密钥不对，在「管理」里重新填' : '同步失败，检查一下网络');
   } finally { syncing = false; btn.textContent = '同步'; }
 }
+async function syncFrom(base, key, manual, pick, btn) {
+  const ver = await (await fetch(base + 'ver.json' + (base === DATA ? '?' + Date.now() : ''), { cache: 'no-store' })).json();
+  LS.set('lastAutoSync', Date.now()); // 连得上才算一次；没网的话下次打开再试
+  // 手机上已经是这一版；或者手机上的更新（上次走快的路拿过新的，这次只连得上慢的）：都不用动
+  if (ver.v === LS.get('cloudVer') || (ver.at || 0) < LS.get('cloudAt', 0)) { if (manual && pick) toast('书都是最新的', 1500); return; }
+  const lib = await syncByChapter(key, ver.v, btn, base); // 只下载改过的章
+  const n = await importLibrary(lib, true);
+  LS.set('cloudVer', ver.v); LS.set('cloudAt', ver.at || 0);
+  const fresh = LS.get('cloudBooks', []).filter((b) => !(b.key in choices()));
+  if (manual && !n && !fresh.length && pick) toast('书都是最新的', 1500);
+  if (!R.book) renderShelf();
+  else if (document.body.classList.contains('toc-open') && tocTab === 'notes') renderTocTab();
+  if (fresh.length && pick) { if (R.book) pendingPick = true; else openPick(); }
+}
 $('#btnSync').onclick = () => cloudSync(true);
 
 // 按章同步：拿目录 → 对出要的书里哪些章本地没有 → 只下载这些 → 拼成跟整包一样的格式交给 importLibrary
-async function syncByChapter(key, v, btn) {
-  const { idx, k } = await fetchIdx(key, v);
+async function syncByChapter(key, v, btn, base = DATA) {
+  const { idx, k } = await fetchIdx(key, v, base);
   await applyAliases(idx.aliases);
   if (idx.inbox) LS.set('inboxAck', idx.inbox); // 电脑收到了哪一版笔记、哪些处理过了
   LS.set('cloudBooks', idx.books.map((b) => ({ key: b.key, title: b.title, count: b.chapters.length })));
@@ -501,7 +529,7 @@ async function syncByChapter(key, v, btn) {
   const got = new Map(), list = [...need];
   let done = 0;
   if (list.length) btn.textContent = `同步中 0/${list.length}`;
-  await pool(list, 6, async (f) => { got.set(f, await fetchPart(k, f)); btn.textContent = `同步中 ${++done}/${list.length}`; });
+  await pool(list, 6, async (f) => { got.set(f, await fetchPart(k, f, base)); btn.textContent = `同步中 ${++done}/${list.length}`; });
   const books = todo.map(({ b, have, coverOk }) => ({
     key: b.key, title: b.title, h: b.h,
     chapters: b.chapters.map((c) => ({ t: c.t, v: c.v, x: have.has(c.f) ? have.get(c.f).x : JSON.parse(got.get(c.f)).x, f: c.f })),
@@ -520,7 +548,7 @@ function askKey() {
   $('#keyOk').onclick = async () => {
     const k = inp.value.trim();
     if (normKey(k).length < 10) { toast('密钥不完整'); return; }
-    LS.set('syncKey', k); LS.set('cloudVer', '');
+    LS.set('syncKey', k); LS.set('cloudVer', ''), LS.set('cloudAt', 0);
     document.body.classList.remove('key-open');
     updateSyncBtn();
     await cloudSync(true);
@@ -771,7 +799,7 @@ async function restoreBackup(data) {
   for (const [k, v] of Object.entries(data.ls || {})) localStorage.setItem(k, v);
   Object.assign(settings, DEFAULTS, LS.get('settings', {})); applySettings();
   notesChanged();
-  LS.set('cloudVer', ''); // 下次同步重新对一遍
+  LS.set('cloudVer', ''), LS.set('cloudAt', 0); // 下次同步重新对一遍
   toast(`已恢复 ${n} 本书和阅读进度`, 3000);
 }
 
@@ -862,7 +890,7 @@ const pickState = () => Object.fromEntries($$('#pickList .sw').map((i) => [i.dat
 $('#pickRescan').onclick = async () => {
   const keep = pickState();
   $('#pickRescan').textContent = '扫描中…';
-  LS.set('cloudVer', '');
+  LS.set('cloudVer', ''), LS.set('cloudAt', 0);
   await cloudSync(true, false);
   $('#pickRescan').textContent = '重新扫描';
   renderPick(keep);
@@ -880,7 +908,7 @@ $('#pickOk').onclick = async () => {
     if (on && !b) needAdd = true;
   }
   LS.set('syncChoice', ch);
-  if (needAdd) { LS.set('cloudVer', ''); await cloudSync(true, false); }
+  if (needAdd) { LS.set('cloudVer', ''), LS.set('cloudAt', 0); await cloudSync(true, false); }
   if (removed.length) setTimeout(() => toast(`${removed.join('、')} 已移出书架，进度留着`, 3000), needAdd ? 3600 : 0);
   else if (!needAdd) toast('已保存');
   renderShelf();

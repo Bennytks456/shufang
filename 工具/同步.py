@@ -12,20 +12,26 @@
   文件编号 = HMAC(钥匙, 章节内容) 前 24 位，看不出是哪一章。
   （2026-12-02 起不再生成整包 lib.bin，V15.5.0 之前的旧版书房不能再同步。）
 
-还在写的章先不传：
-  定时任务跑的时候，章节文件「最近 10 分钟改过」就当它还在写——
-  改到一半的章先沿用上次传的那一版，新的一章先不出现，等停笔 10 分钟后再传。
-  手动运行（open ~/.shufang/书房同步.app，或直接跑这个脚本）= 马上全部上传，不等。
-  怎么分辨：定时任务会先放一个记号 ~/.shufang/.auto 再叫醒同步；没有记号就是手动。
+什么都不等（2026-12-18 用户定的）：
+  定时任务每次跑，改过的章、新写的章都马上传，哪怕还在写。
+  以前有「停笔 10 分钟才传」的规矩（12-02 全部都等，12-08 改成只等新章），用户三次问「为什么书房里还没有」，就取消了。
+  想恢复就把 HOLD 改回 10 * 60：定时任务跑的时候，还没传过的新章最近这么久改过就先不出现。
+  定时和手动怎么分辨：定时任务会先放一个记号 ~/.shufang/.auto 再叫醒同步；没有记号就是手动（手动永远不等）。
 
 手机笔记（V16.2.0 起）：
   手机把用户在书房里记的笔记加密后放到同一个仓库的 inbox 分支（notes.bin，b"SN1" + 盐 + iv + 密文）。
   这里每次运行先去看一眼，有新的就解开，写进每本书的 .草稿/手机笔记.md，给写书的会话读。
   会话处理完一条，在 .草稿/手机笔记_处理记录.md 里记一行「- [编号]：怎么处理的」，下次同步会回传给手机。
 
-参数：--now 马上全部上传  --auto 当成定时任务  --force 没变化也重传  --dry 只看不传
+一改就传（2026-12-19 用户说「我不要等了」）：
+  不带参数运行（定时任务叫起来的就是这样）= 先整套查一次，然后盯着所有章节文件，每 2 秒看一眼修改时间和大小，
+  一变就上传（两次上传最少隔 GAP 秒）。盯 15 分钟自己退出，定时任务每 20 秒看一眼，没在跑就再叫起来。
+  传到两个分支：live 每次都传，手机 V16.3.0 起直接读它，传完马上就有；
+  main（网页托管，旧版手机和没网时的后路）最多 5 分钟传一次，因为 GitHub 每小时只让网页重建十来次。
+
+参数（带任何一个都只跑一次、不盯）：--now 马上全部上传  --auto 当成定时任务  --force 没变化也重传  --dry 只看不传  --once 只跑一次
 """
-import gzip, hashlib, hmac, json, os, re, secrets, subprocess, sys, time
+import fcntl, gzip, hashlib, hmac, json, os, re, secrets, signal, subprocess, sys, time
 import urllib.error, urllib.request
 from pathlib import Path
 
@@ -43,10 +49,18 @@ REPO = HOME / "data"
 STATE = HOME / "已上传.json"    # 每个章节文件上次传的是哪一版
 STAMP = HOME / "上次同步.txt"
 AUTO_MARK = HOME / ".auto"
-HOLD = 10 * 60                  # 最近 10 分钟改过 = 还在写
+HOLD = 0                        # 0 = 不等。改成秒数（比如 10 * 60）：还没传过的新章最近这么久改过，定时任务先不传
 REMOTE = "https://github.com/Bennytks456/shufang-data.git"
 SLUG = "Bennytks456/shufang-data"
 INBOX = HOME / "收到的笔记.json"   # 手机上次送来的那一版笔记
+LOCK = HOME / ".锁"                # 同一时间只让一个同步在动本地仓库
+MAIN_STAMP = HOME / "上次传网页.json"  # main 分支（网页托管）上次传的是哪一版、什么时候
+POLL = 2            # 盯着的时候，每几秒看一眼文件
+SETTLE = 8          # 文件一直在变，最多等这么多秒就先传
+GAP = 20            # 两次上传最少隔几秒（一直在写的章，这么久传一次）
+IDLE_EVERY = 300    # 没有变化也每 5 分钟整套查一次：收手机笔记、处理记录、把网页托管那边补齐
+MAIN_GAP = 300      # 网页托管（main 分支）最多 5 分钟传一次
+LIFE = 15 * 60      # 盯这么久就退出，定时任务会再叫起来（顺便换上改过的脚本）
 NOTE_FILE, DONE_FILE = "手机笔记.md", "手机笔记_处理记录.md"
 DONE_RE = re.compile(r"^\s*[-*]\s*\[?([0-9a-z]{6,16})\]?\s*[:：]\s*(.+?)\s*$")
 # 网络卡住（每秒不到 1 KB 持续 60 秒）就放弃，不会一直挂着；也不弹出要密码的提示
@@ -138,12 +152,14 @@ def open_notes(raw, key):
     return json.loads(AESGCM(dk).decrypt(raw[19:31], raw[31:], None))
 
 
-def pull_notes(key):
-    """看手机有没有送来新的笔记。连不上、解不开，就沿用上次收到的。"""
+def pull_notes(key, check=True):
+    """看手机有没有送来新的笔记。连不上、解不开，就沿用上次收到的。check=False：不联网，只用上次收到的。"""
     try:
         st = json.loads(INBOX.read_text("utf-8"))
     except Exception:
         st = {}
+    if not check:
+        return st
     try:
         out = subprocess.run([*GIT, "ls-remote", REMOTE, "refs/heads/inbox"], capture_output=True, text=True, env=GIT_ENV, timeout=30).stdout.split()
         sha = out[0] if out else ""
@@ -226,7 +242,7 @@ def write_note_files(st):
 
 
 def plan(scanned, ids, state, hold):
-    """每本书这次用哪些章。没变的沿用上次那一版；还在写的先不传；其余重新读。"""
+    """每本书这次用哪些章。没变的沿用上次那一版；新章还在写的先不传；其余（包括刚改过的旧章）重新读。"""
     now = time.time()
     books, held = [], 0
     for book, files in scanned:
@@ -237,11 +253,9 @@ def plan(scanned, ids, state, hold):
             k = f"{bid}/{vol.name}/{f.name}"
             prev = state.get(k)
             same = bool(prev) and prev.get("m") == st.st_mtime_ns and prev.get("s") == st.st_size
-            if not same and hold and 0 <= now - st.st_mtime < hold:
+            if not prev and hold and 0 <= now - st.st_mtime < hold:
                 held += 1
-                if not prev:
-                    continue      # 新的一章还在写：先不出现
-                same = True       # 改到一半：先沿用上次传的那一版
+                continue          # 新的一章还在写：先不出现。传过的章改了不等，马上传
             items.append({"k": k, "prev": prev if same else None, "vol": vol, "f": f, "st": st})
         books.append((book, bid, items))
     return books, held
@@ -329,7 +343,7 @@ def publish(digest):
     (REPO / "lib.bin").unlink(missing_ok=True)   # 以前的整包，不再用
     (REPO / "ver.json").write_text(json.dumps({"v": digest, "at": int(time.time()), "s": 2}))
     (REPO / ".nojekyll").write_text("")
-    run = lambda *c, t=60: subprocess.run([*GIT, *c], cwd=REPO, check=True, capture_output=True, text=True, env=GIT_ENV, timeout=t)
+    run = git
     if not (REPO / ".git").exists():
         run("init", "-q", "-b", "main"); run("remote", "add", "origin", REMOTE)
     # 每次都做一个没有历史的新提交，旧版本不堆在网上
@@ -338,13 +352,36 @@ def publish(digest):
     commit = run("commit-tree", tree, "-m", f"sync {digest}").stdout.strip()
     run("update-ref", "refs/heads/main", commit)
     run("symbolic-ref", "HEAD", "refs/heads/main")
-    run("push", "-q", "-f", "origin", "main", t=300)
-    # 本机的旧版本马上清掉（以前没清，攒到过 6 GB）
-    run("reflog", "expire", "--expire=now", "--all")
-    run("gc", "-q", "--prune=now", t=300)
+    push_out(digest)
 
 
-def main():
+def git(*c, t=60):
+    return subprocess.run([*GIT, *c], cwd=REPO, check=True, capture_output=True, text=True, env=GIT_ENV, timeout=t)
+
+
+def main_due(digest):
+    """网页托管（main 分支）是不是该补传了：传的不是现在这一版，而且离上次传它已经过了 MAIN_GAP"""
+    try:
+        d = json.loads(MAIN_STAMP.read_text("utf-8"))
+    except Exception:
+        return True
+    return d.get("v") != digest and time.time() - d.get("at", 0) >= MAIN_GAP
+
+
+def push_out(digest):
+    """live 分支每次都推（手机直接读它，推完马上就有）；main 分支（网页托管）最多 MAIN_GAP 秒推一次。"""
+    refs, to_main = ["refs/heads/main:refs/heads/live"], main_due(digest)
+    if to_main:
+        refs.append("refs/heads/main:refs/heads/main")
+    git("push", "-q", "-f", "origin", *refs, t=300)
+    if to_main:
+        MAIN_STAMP.write_text(json.dumps({"v": digest, "at": int(time.time())}))
+        # 本机的旧版本清掉（以前没清，攒到过 6 GB）。跟着 main 走，最多 5 分钟清一次
+        git("reflog", "expire", "--expire=now", "--all")
+        git("gc", "-q", "--prune=now", t=300)
+
+
+def main(check_notes=True):
     key = get_key()
     (HOME / "最后一次检查.txt").write_text(time.strftime("%Y-%m-%d %H:%M:%S") + "\n", "utf-8")  # 定时任务还在跑的证据
     scanned = exp.scan()
@@ -355,15 +392,17 @@ def main():
         auto = False    # 还没有上传记录（第一次用）：全部照现在的样子传
     books, held = plan(scanned, ids, state or {}, HOLD if auto else 0)
     excluded = exp.excluded_keys()
-    notes = pull_notes(key)
+    notes = pull_notes(key, check_notes)
     try:
         inbox = {"at": notes.get("at", 0), "handled": write_note_files(notes)}
     except Exception as e:
         inbox = {"at": notes.get("at", 0), "handled": {}}
         log_idle(f"手机笔记没能写进书的文件夹：{e}")
     digest = digest_of(books, aliases, excluded, inbox)
-    note = f"（{held} 章还在写，先不传）" if held else ""
+    note = f"（{held} 章新章还在写，先不传）" if held else ""
     if STAMP.exists() and STAMP.read_text().strip() == digest and "--force" not in sys.argv:
+        if "--dry" not in sys.argv and (REPO / ".git").exists() and main_due(digest):
+            push_out(digest)   # 内容没变，可是网页托管那边还是旧的（上次只传了 live）：补上
         log_idle("没有变化" + note); return
     if "--dry" in sys.argv:
         log(f"试跑：读到 {len(books)} 本{note}"); return
@@ -376,13 +415,72 @@ def main():
     LAST_SAID.unlink(missing_ok=True)  # 上传之后的第一句「没有变化」还是会记一次
 
 
-if __name__ == "__main__":
-    import signal
+def one_pass(check_notes=True):
+    """跑一次同步。同一时间只让一个在跑；最多跑 15 分钟。出错只记一笔，不往外抛。"""
     signal.signal(signal.SIGALRM, lambda *a: (log("超过 15 分钟没跑完，这次先放弃，下次再试"), os._exit(1)))
-    signal.alarm(15 * 60)  # 整个同步最多跑 15 分钟，免得卡住后面每一次
+    signal.alarm(15 * 60)
     try:
-        main()
+        HOME.mkdir(exist_ok=True)
+        with open(LOCK, "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            main(check_notes)
+        return True
     except subprocess.TimeoutExpired as e:
-        log(f"上传超时（{' '.join(map(str, e.cmd[-4:]))}），下次再试")
+        log_idle(f"上传超时（{' '.join(map(str, e.cmd[-4:]))}），下次再试")
     except subprocess.CalledProcessError as e:
-        log(f"上传失败：{(e.stderr or '').strip()[:200]}，下次再试")
+        log_idle(f"上传失败：{(e.stderr or '').strip()[:200]}，下次再试")
+    except Exception as e:
+        log_idle(f"同步出错：{type(e).__name__}: {e}")
+    finally:
+        signal.alarm(0)
+    return False
+
+
+def quick_sig():
+    """所有章节文件的名字、修改时间、大小，加上封面和不同步名单。只看文件信息，不读内容，很快。"""
+    return exp.signature(exp.scan())
+
+
+def watch():
+    """先整套查一次，然后盯着：文件一变就传。"""
+    mine = [Path(__file__).resolve(), Path(__file__).resolve().parent / "导出我的书.py"]
+    born = [f.stat().st_mtime for f in mine]
+    start = time.time()
+    one_pass()
+    last_pass = last_full = time.time()
+    try:
+        done_sig = quick_sig()
+    except OSError:
+        done_sig = None
+    seen, since = done_sig, None      # seen：上一眼看到的样子；since：从什么时候起跟上次传的不一样
+    while time.time() - start < LIFE:
+        time.sleep(POLL)
+        if [f.stat().st_mtime for f in mine] != born:
+            return                    # 脚本改过了：退出，让定时任务用新的重新叫起来
+        try:
+            sig = quick_sig()
+        except OSError:
+            continue                  # 正好有文件在搬、在改名：下一眼再看
+        now = time.time()
+        if sig != done_sig:
+            since = since or now
+            still = sig == seen       # 跟上一眼一样 = 这一下改完了
+            seen = sig
+            if (still or now - since >= SETTLE) and now - last_pass >= GAP:
+                full = now - last_full >= IDLE_EVERY
+                if one_pass(check_notes=full):
+                    done_sig, since = sig, None
+                last_pass = time.time()
+                if full:
+                    last_full = last_pass
+        else:
+            seen, since = sig, None
+            if now - last_full >= IDLE_EVERY:
+                one_pass()
+                last_pass = last_full = time.time()
+
+
+if __name__ == "__main__":
+    if any(a in sys.argv for a in ("--now", "--auto", "--force", "--dry", "--once")):
+        sys.exit(0 if one_pass() else 1)
+    watch()

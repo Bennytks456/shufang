@@ -119,7 +119,8 @@ def scan():
         vols = [d for d in book.iterdir() if d.is_dir() and not d.name.startswith(".")]
         for vol in sorted(vols, key=vol_key):
             chs = [f for f in vol.glob("第*章*.md") if re.match(r"第\d+章", f.name)]
-            files += [(vol, f) for f in sorted(chs, key=chap_no)]
+            # 同一个章号有两份（比如「第07章_后门.md」和「第07章_后门 2.md」，用户想两版都留着看）：两份都要，原来那份在前
+            files += [(vol, f) for f in sorted(chs, key=lambda f: (chap_no(f), f.stem))]
         if files:
             out.append((book, files))
     return out
