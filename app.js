@@ -5,6 +5,7 @@ const $$ = (s) => [...document.querySelectorAll(s)];
 /* ---------- 存储 ---------- */
 const DB = (() => {
   let dbp;
+  const drop = () => { dbp = null; }; // 连接没了（手机把网页冻住、挤掉过）：下次用的时候重新连，不用划掉重开
   function open() {
     if (!dbp) dbp = new Promise((ok, no) => {
       const r = indexedDB.open('shufang', 2);
@@ -12,18 +13,27 @@ const DB = (() => {
         const db = r.result;
         for (const s of ['books', 'content', 'covers']) if (!db.objectStoreNames.contains(s)) db.createObjectStore(s, { keyPath: 'id' });
       };
-      r.onsuccess = () => ok(r.result);
-      r.onerror = () => no(r.error);
+      r.onsuccess = () => { const db = r.result; db.onclose = drop; db.onversionchange = () => { db.close(); drop(); }; ok(db); };
+      r.onerror = () => { drop(); no(r.error || new Error('打不开存储')); };
     });
     return dbp;
   }
-  async function tx(store, mode, fn) {
-    const db = await open();
+  // stores：一张表的名字，或者几张表的名单（一起成功、一起失败）
+  async function tx(stores, mode, fn, again = true) {
+    let t;
+    try { t = (await open()).transaction(stores, mode); }
+    catch (e) { drop(); if (again) return tx(stores, mode, fn, false); throw e; } // 连接已经失效：重连再试一次
     return new Promise((ok, no) => {
-      const t = db.transaction(store, mode);
-      const req = fn(t.objectStore(store));
+      let req;
+      const fail = () => {
+        const e = t.error || (req && req.error) || new Error('存储出错');
+        if (/UnknownError|InvalidStateError/.test(e.name || '') || /connection|closing/i.test(e.message || '')) drop();
+        no(e);
+      };
       t.oncomplete = () => ok(req && req.result);
-      t.onerror = () => no(t.error);
+      t.onabort = t.onerror = fail; // 以前只接 onerror：事务被中途打断时永远等不到结果，「同步中…」就卡死了
+      try { req = fn(typeof stores === 'string' ? t.objectStore(stores) : t); }
+      catch (e) { try { t.abort(); } catch (x) { /* 已经断了 */ } no(e); }
     });
   }
   return {
@@ -31,6 +41,8 @@ const DB = (() => {
     get: (s, k) => tx(s, 'readonly', (o) => o.get(k)),
     put: (s, v) => tx(s, 'readwrite', (o) => o.put(v)),
     del: (s, k) => tx(s, 'readwrite', (o) => o.delete(k)),
+    // 几条记录一起写（[[表, 记录], …]）：要么都写上，要么都没写
+    putAll: (pairs) => tx([...new Set(pairs.map((p) => p[0]))], 'readwrite', (t) => { pairs.forEach(([s, v]) => t.objectStore(s).put(v)); }),
   };
 })();
 
@@ -96,7 +108,7 @@ const loadedFonts = new Set();
 function loadFont(f) {
   if (!f.href || loadedFonts.has(f.id)) return;
   loadedFonts.add(f.id);
-  const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = f.href; document.head.append(l);
+  const l = document.createElement('link'); l.rel = 'stylesheet'; l.crossOrigin = 'anonymous'; l.href = f.href; document.head.append(l);
 }
 function saveSettings() { LS.set('settings', settings); applySettings(); }
 function applySettings() {
@@ -243,14 +255,16 @@ async function parseEpub(buf) {
 /* ---------- 导入 ---------- */
 function newId() { return 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
 
-async function saveBook(meta, chapters) {
+// keepContent：正文跟手机里存着的一模一样，只存书的信息（大书一本 8 MB，不用白写一遍）
+async function saveBook(meta, chapters, keepContent) {
   meta.count = chapters.length;
+  meta.tl = chapters.map((c) => c.t); // 章名单：书架算「几章未读」时只认现在还在的章
   meta.updatedAt = Date.now();
-  await DB.put('content', { id: meta.id, chapters });
-  await DB.put('books', meta);
+  if (keepContent) await DB.put('books', meta);
+  else await DB.putAll([['content', { id: meta.id, chapters }], ['books', meta]]); // 正文和书的信息一起写，不会只写上一半
 }
 
-const VERSION = '16.4.0'; // 大功能升第一位，小改动升第二位，小修补升第三位
+const VERSION = '16.5.0'; // 大功能升第一位，小改动升第二位，小修补升第三位
 
 // 每本「我的书」的同步开关：true 同步，false 不同步，没记录 = 新书，还没决定
 const choices = () => LS.get('syncChoice', {});
@@ -272,13 +286,17 @@ async function applyAliases(aliases) {
     if (alias === key) continue;
     if (alias in ch) { if (ch[alias] === true && ch[key] !== true) ch[key] = true; delete ch[alias]; }
     const from = 'pc:' + alias, to = 'pc:' + key;
+    for (const pre of ['prog:', 'pos:', 'marks:', 'notes:']) { // 书不在书架上（删过）也要搬：这些本来就是留着的
+      const v = localStorage.getItem(pre + from);
+      if (v === null) continue;
+      const cur = localStorage.getItem(pre + to);
+      if (cur === null) localStorage.setItem(pre + to, v);
+      else if (pre === 'marks:' || pre === 'notes:') { try { localStorage.setItem(pre + to, JSON.stringify([...JSON.parse(cur), ...JSON.parse(v)])); } catch (e) { /* 留着现在那份 */ } }
+      localStorage.removeItem(pre + from);
+      if (pre === 'notes:') LS.set('notesDirty', true); // 笔记换了书的编号：重新送一次给电脑
+    }
     const b = await DB.get('books', from);
     if (!b) continue;
-    for (const pre of ['prog:', 'pos:']) {
-      const v = localStorage.getItem(pre + from);
-      if (v && !localStorage.getItem(pre + to)) localStorage.setItem(pre + to, v);
-      localStorage.removeItem(pre + from);
-    }
     const cv = await DB.get('covers', from);
     if (cv) { if (!(await DB.get('covers', to))) { cv.id = to; await DB.put('covers', cv); } await DB.del('covers', from); }
     if (!(await DB.get('books', to))) {
@@ -307,31 +325,44 @@ async function importLibrary(lib, cloud) {
     if (same) continue;
     const added = old ? b.chapters.length - old.count : 0;
     // 红点按章名记（删章、插章都不会错位）。标的是：新加的章，和读过（哪怕一点）之后又改过的章
-    let upd = [], diffs = !old, oc = [], rewritten = false;
+    let upd = [], diffs = !old, oc = [], rewritten = false, sameParts = false;
+    const back = new Map(); // 只改了名的章：旧章名 → 新章名
     if (old) {
-      oc = ((await DB.get('content', id)) || {}).chapters || [];
+      oc = Array.isArray(b.oc) ? b.oc : ((await DB.get('content', id)) || {}).chapters || [];
       const now = new Set(b.chapters.map((c) => c.t)), had = new Set(oc.map((c) => c.t));
-      // 整本重写：旧的章名、旧的正文一个都不剩。手机上当成从头开始的书
+      // 整本重写：旧的章名、旧的正文一个都不剩。手机上当成从头开始的书。
+      // 旧的不到 3 章不算：只有一两章的新书，改个章名再改几个字就会被当成重写
       const texts = new Set(oc.map((c) => c.x));
-      rewritten = oc.length > 0 && b.chapters.length > 0 && !b.chapters.some((c) => had.has(c.t) || texts.has(c.x));
+      rewritten = oc.length >= 3 && b.chapters.length > 0 && !b.chapters.some((c) => had.has(c.t) || texts.has(c.x));
       if (rewritten) resetReading(id, b.chapters[0].t);
+      else {
+        // 只改了章名、重排了章号（正文一个字没变）：读到哪、读没读过、书签、笔记都跟着新名字走，也不算「有更新」
+        const gone = new Map(oc.filter((c) => !now.has(c.t)).map((c) => [c.x, c.t])); // 名字已经不在了的旧章：正文 → 旧章名
+        for (const c of b.chapters) { const ot = !had.has(c.t) && gone.get(c.x); if (ot) { back.set(ot, c.t); gone.delete(c.x); } }
+        if (back.size) followRenames(id, back);
+      }
       const p = progOf(id), pos = getPos(id);
-      const set = new Set(updTitles(old.upd, oc).filter((t) => now.has(t)));
-      const oldBy = new Map(oc.map((c) => [c.t, c])); // 按章名对照，中间插章、删章不会让后面的章都算「改过」
+      const oldUpd = updTitles(old.upd, oc);
+      const set = new Set(oldUpd.map((t) => back.get(t) || t).filter((t) => now.has(t)));
+      const oldBy = new Map(oc.map((c) => [back.get(c.t) || c.t, c])); // 按章名对照，中间插章、删章不会让后面的章都算「改过」
+      const scale = new Map(); // 变长变短了的章：章名 → 旧字数 ÷ 新字数
       if (oc.length !== b.chapters.length || oc.some((c, i) => c.t !== b.chapters[i].t)) diffs = true;
       b.chapters.forEach((c, i) => {
         const o = oldBy.get(c.t);
         if (o && o.x === c.x) return;
         diffs = true;
+        if (o && o.x.length && c.x.length && o.x.length !== c.x.length) scale.set(c.t, o.x.length / c.x.length);
         const touched = pos ? !!pos[c.t] : !!p && i <= p.c;
         if (p && (!o || touched)) set.add(c.t);
       });
-      upd = [...set];
-      markUnread(id, upd);
+      upd = rewritten ? [] : [...set]; // 整本重写的跟新书一样：全算没读，不用再满篇红点
+      markUnread(id, upd, scale);
+      // 每一章都还是手机里存着的那一份（连卷名都没变）：正文不用重写
+      sameParts = oc.length === b.chapters.length && oc.every((c, i) => c.f && c.f === b.chapters[i].f);
     }
     const meta = { id, title: b.title, source: 'pc', size, h: b.h, upd, j: 1, addedAt: old ? old.addedAt : Date.now(),
       newAt: diffs ? Date.now() : (old && (old.newAt || old.updatedAt)) || Date.now() }; // newAt：内容上次有变化的时间，给书架「最近更新」排序用
-    await saveBook(meta, b.chapters);
+    await saveBook(meta, b.chapters, sameParts);
     const coverChanged = await syncPcCover(id, b.cover, b.coverId);
     const pg = progOf(id);
     if (pg && old) { // 进度跟着章名走
@@ -340,18 +371,31 @@ async function importLibrary(lib, cloud) {
       if (ni >= 0 && (ni !== pg.c || !pg.t)) LS.set('prog:' + id, { ...pg, c: ni, t });
     }
     if (R.book && R.book.id === id) { // 正在看这本：按章名对回当前这一章，内容有变就原地重画
-      const curT = (R.chapters[R.c] || {}).t, ratio = curRatio(), moved = R.moved, was = R.chapters;
+      const curT = (R.chapters[R.c] || {}).t, ratio = curRatio(), moved = R.moved, was = R.chapters, anchor = topAnchor();
       // 屏幕上现在摆着的那几章（上下连着读时不止一章）一个字没变、位置也没变：不用重画，免得每分钟同步一次就闪一下。
       // 摆着的是原来的最后一章、后面又多了新章，要重画，章末才会出现「下一章」
       const shown = secs().map((el) => +el.dataset.i);
       const untouched = shown.length > 0 && shown.every((i) => was[i] && b.chapters[i] && was[i].t === b.chapters[i].t && was[i].x === b.chapters[i].x)
         && !(shown.includes(was.length - 1) && b.chapters.length !== was.length);
       R.chapters = b.chapters; R.book = meta;
-      let ni = b.chapters.findIndex((c) => c.t === curT);
+      const nowT = back.get(curT) || curT; // 正在看的这一章要是只改了名，跟着新名字走
+      let ni = b.chapters.findIndex((c) => c.t === nowT);
       if (ni < 0) ni = Math.min(R.c, b.chapters.length - 1);
+      // 按比例只是备用的办法（屏幕上那一段自己被改掉了才用），也按字数折算一下
+      const wasCur = was[R.c], nowCur = b.chapters[ni];
+      const r2 = wasCur && nowCur && nowCur.x.length ? clamp(ratio * wasCur.x.length / nowCur.x.length, 0, 1) : ratio;
       if (rewritten) { ttsStop(); resetReading(id, b.chapters[0].t); R.c = 0; renderChapter(0); R.moved = false; } // 正在看的旧版没了：回到新版第一章开头
-      else if (diffs && !untouched) { R.c = ni; renderChapter(ratio); R.moved = moved; if (TTS.on) TTS.ci = ni; }
-      else if (diffs) { updateInfo(); if (document.body.classList.contains('toc-open')) renderTocTab(); } // 别的章变了：只更新章数和目录
+      else if (diffs && !untouched) {
+        R.c = ni;
+        if (selActive()) { R.stale = true; setTimeout(redrawStale, 1500); } // 正选着字：一重画选中的字就没了，等选完再画
+        else { renderChapter(r2, anchor); R.moved = moved; }
+        if (TTS.on) TTS.ci = ni;
+      } else if (diffs) updateInfo(); // 别的章变了：只更新章数
+      if (diffs) {
+        $('#chapSlider').max = R.chapters.length - 1;
+        if (findBook === id && findQ) runFind(findQ); // 搜索结果记的是旧的第几章：照原来的词重搜一遍
+        if (document.body.classList.contains('toc-open')) renderTocTab();
+      }
     }
     if (old && old.title !== b.title) changed.push(`《${old.title}》改名为《${b.title}》`);
     if (!diffs) { if (coverChanged && old) changed.push(`《${b.title}》换了封面`); continue; } // 内容一样：只提示封面、改名
@@ -435,18 +479,26 @@ async function aesOpen(k, iv, data) {
 async function liveBase(manual) {
   if (!manual && Date.now() < LS.get('liveSkipUntil', 0)) return null; // 刚被限流过：自动同步先歇一会，别每分钟去碰钉子
   const heads = ghToken() ? [{ Authorization: 'Bearer ' + ghToken() }, {}] : [{}];
-  let limited = false;
+  let skip = 0, down = 0;
   for (const h of heads) {
     const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 6000);
     try {
       const r = await fetch('https://api.github.com/repos/' + GH_REPO + '/git/ref/heads/live',
         { cache: 'no-store', signal: ctl.signal, headers: { ...h, Accept: 'application/vnd.github+json' } });
-      if (!r.ok) { if (r.status === 403 || r.status === 429) limited = true; continue; }
+      if (h.Authorization) { if (r.status === 401) setTokenBad(true); else if (r.ok) setTokenBad(false); } // 令牌过期、被删：书架上提醒去换
+      if (!r.ok) {
+        if (r.status === 403 || r.status === 429) { // 问得太勤被限流：等到 GitHub 说的解禁时间（最多一小时）；没说就歇 10 分钟
+          const reset = +r.headers.get('x-ratelimit-reset') * 1000, now = Date.now();
+          skip = Math.max(skip, r.headers.get('x-ratelimit-remaining') === '0' && reset > now && reset < now + 3600000 ? reset + 5000 : now + 600000);
+        }
+        continue;
+      }
       const sha = ((await r.json()).object || {}).sha || '';
       if (/^[0-9a-f]{40}$/.test(sha)) return 'https://raw.githubusercontent.com/' + GH_REPO + '/' + sha + '/';
-    } catch (e) { /* 换下一种问法 */ } finally { clearTimeout(timer); }
+    } catch (e) { down++; /* 换下一种问法 */ } finally { clearTimeout(timer); }
   }
-  if (limited) LS.set('liveSkipUntil', Date.now() + 10 * 60000);
+  if (down === heads.length) skip = Math.max(skip, Date.now() + 120000); // 根本连不上 GitHub 的接口（超时、被挡）
+  if (skip) LS.set('liveSkipUntil', skip);
   return null;
 }
 // 按章：目录
@@ -461,7 +513,7 @@ async function fetchIdx(key, v, base = DATA) {
 }
 // 按章：一章（或一张封面）
 async function fetchPart(k, f, base = DATA) {
-  const r = await fetch(base + 'c/' + f + '.bin', { cache: 'force-cache' }); // 文件名就是内容编号，内容不会变，可以放心用缓存
+  const r = await fetch(base + 'c/' + f + '.bin', { cache: base === DATA ? 'force-cache' : 'no-store' }); // 文件名就是内容编号，内容不会变，可以放心用缓存
   if (!r.ok) throw new Error('下载失败 ' + f);
   const u8 = new Uint8Array(await r.arrayBuffer());
   return gunzipText(await aesOpen(k, u8.subarray(0, 12), u8.subarray(12)));
@@ -473,60 +525,93 @@ async function partId(k, ch) {
 }
 // 同时最多下 n 个
 async function pool(items, n, fn) {
-  let i = 0;
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) await fn(items[i++]); }));
+  let i = 0, failed = false; // 有一个失败了，别的就不再往下拿（以前会接着把剩下的全下完）
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (i < items.length && !failed) { try { await fn(items[i++]); } catch (e) { failed = true; throw e; } }
+  }));
 }
 
 // 书房开着时每分钟自动看一次有没有新的（用户 2026-12-19 定的，之前是 20 分钟）；点「同步」按钮不受限制。
 // 定时器 60 秒跳一次，这里留一点余量，免得差零点几秒就要等到下一跳
 const AUTO_SYNC_MS = 50000;
-let syncing = false, pendingPick = false, quietSync = false;
+let syncing = null, syncAt = 0, quietSync = false; // syncing：正在跑的那一次同步
+// 下一次同步把整个目录重新对一遍（不管版本号变没变）。用记号而不是直接清版本号：正在跑的那一次收尾时会把版本号写回去
+function forceResync() { LS.set('forceSync', true); }
 async function cloudSync(manual, pick = true) {
   const key = LS.get('syncKey', '');
   if (!key) { if (manual) askKey(); return; }
-  if (syncing || (!manual && Date.now() - LS.get('lastAutoSync', 0) < AUTO_SYNC_MS)) return;
-  syncing = true; quietSync = !manual;
-  const btn = $('#btnSync');
+  if (syncing && Date.now() - syncAt < 180000) { // 有一次正在跑（跑了三分钟还没完的当它卡死了，不等它）
+    if (!manual) return;
+    $('#btnSync').textContent = '同步中…'; // 手动点的不能当没点过：等这一次跑完，自己再查一遍
+    await syncing.catch(() => {});
+    return cloudSync(manual, pick);
+  }
+  if (!manual && Date.now() - LS.get('lastAutoSync', 0) < AUTO_SYNC_MS) return;
+  if (!manual) LS.set('lastAutoSync', Date.now()); // 自动的从开始试的时候算：连不上也是一分钟后再试，不会隔一次才试
+  const run = runSync(key, manual, pick);
+  syncing = run; syncAt = Date.now();
+  try { await run; } finally { if (syncing === run) syncing = null; }
+}
+async function runSync(key, manual, pick) {
+  quietSync = !manual;
+  const btn = $('#btnSync'), jobs = [];
+  const job = () => { const j = { on: true }; jobs.push(j); return j; }; // 每条路一个：这条路不走了，它还没下完的部分就不许再动按钮上的字
   if (manual) btn.textContent = '同步中…'; // 自动看的时候没有新的就不动按钮，免得每分钟闪一下
+  if (LS.get('forceSync', false)) { localStorage.removeItem('forceSync'); LS.set('cloudVer', ''); LS.set('cloudAt', 0); }
   try {
     let done = false;
     const fast = await liveBase(manual);
     if (fast) {
-      try { await syncFrom(fast, key, manual, pick, btn); done = true; }
-      catch (e) { if (e.message === '密钥不对') throw e; console.warn('快的那条路不通，改走网页托管', e); }
+      try { await syncFrom(fast, key, manual, pick, btn, job(), false); done = true; }
+      catch (e) { if (e.message === '密钥不对') throw e; jobs.forEach((j) => { j.on = false; }); console.warn('快的那条路不通，改走网页托管', e); }
     }
-    if (!done) await syncFrom(DATA, key, manual, pick, btn);
+    if (!done) await syncFrom(DATA, key, manual, pick, btn, job(), true);
   } catch (e) {
     console.warn(e);
     if (manual || e.message === '密钥不对') toast(e.message === '密钥不对' ? '同步失败：密钥不对，在「管理」里重新填' : '同步失败，检查一下网络');
-  } finally { syncing = false; quietSync = false; btn.textContent = '同步'; }
+  } finally { jobs.forEach((j) => { j.on = false; }); quietSync = false; btn.textContent = '同步'; }
 }
-async function syncFrom(base, key, manual, pick, btn) {
-  const ver = await (await fetch(base + 'ver.json' + (base === DATA ? '?' + Date.now() : ''), { cache: 'no-store' })).json();
-  LS.set('lastAutoSync', Date.now()); // 连得上才算一次；没网的话下次打开再试
+// slow：这次走的是慢的那条路（网页托管），拿到的可能是几分钟前的
+async function syncFrom(base, key, manual, pick, btn, job, slow) {
+  const verUrl = base + 'ver.json' + (base === DATA ? '?' + Date.now() : '');
+  let res = await fetch(verUrl, { cache: 'no-store' });
+  if (!res.ok && base !== DATA) { await new Promise((r) => setTimeout(r, 1200)); res = await fetch(verUrl, { cache: 'no-store' }); }
+  if (!res.ok) throw new Error('no-ver');
+  const ver = await res.json();
+  LS.set('lastAutoSync', Date.now());
+  // 没问到最快那条路上的最新一版时要照实说，不能说「都是最新的」
+  const upToDate = slow ? '没连上最快的那条路，书可能晚几分钟才更新' : '书都是最新的';
   // 手机上已经是这一版；或者手机上的更新（上次走快的路拿过新的，这次只连得上慢的）：都不用动
-  if (ver.v === LS.get('cloudVer') || (ver.at || 0) < LS.get('cloudAt', 0)) { if (manual && pick) toast('书都是最新的', 1500); return; }
-  btn.textContent = '同步中…';
-  const lib = await syncByChapter(key, ver.v, btn, base); // 只下载改过的章
+  if (ver.v === LS.get('cloudVer') || (ver.at || 0) < LS.get('cloudAt', 0)) {
+    if (manual && pick && !askNewBooks(true)) toast(upToDate, slow ? 3000 : 1500); // 没有新内容，可是有还没决定的新书：照样问
+    return;
+  }
+  if (job.on) btn.textContent = '同步中…';
+  const lib = await syncByChapter(key, ver.v, btn, base, job); // 只下载改过的章
   const n = await importLibrary(lib, true);
   LS.set('cloudVer', ver.v); LS.set('cloudAt', ver.at || 0);
-  const fresh = LS.get('cloudBooks', []).filter((b) => !(b.key in choices()));
-  if (manual && !n && !fresh.length && pick) toast('书都是最新的', 1500);
-  if (!R.book) renderShelf();
+  const asking = pick && askNewBooks(manual);
+  if (manual && !n && !asking && pick) toast(upToDate, slow ? 3000 : 1500);
+  if (!R.book) { if (n) renderShelf(); } // 书架上没有东西变就不重画（重画要把每张封面再解一遍）
   else if (document.body.classList.contains('toc-open') && tocTab === 'notes') renderTocTab();
-  if (fresh.length && pick) {
-    // 自动同步时，问过一次、点了「以后再说」的新书不再每分钟弹出来；手动点「同步」还是会问
-    const keys = fresh.map((b) => b.key), asked = LS.get('pickAsked', []).filter((k) => keys.includes(k));
-    if (manual || keys.some((k) => !asked.includes(k))) {
-      LS.set('pickAsked', keys);
-      if (R.book) pendingPick = true; else openPick();
-    }
-  }
+}
+// 电脑上有还没决定要不要同步的新书：弹「同步哪些书」。返回弹了（或者记下了等会儿弹）没有。
+// 自动同步时每本新书只弹一次（点了「以后再说」就不再每分钟弹）；手动点「同步」每次都问。
+// 正在看书就先记着，回到书架再弹。记在手机里而不是内存里：APP 被系统重新载入也不会忘
+function askNewBooks(manual) {
+  const keys = LS.get('cloudBooks', []).filter((b) => !(b.key in choices())).map((b) => b.key);
+  if (!keys.length) { localStorage.removeItem('pickPending'); return false; }
+  const asked = LS.get('pickAsked', []);
+  if (!manual && !LS.get('pickPending', false) && keys.every((k) => asked.includes(k))) return false;
+  if (R.book) { LS.set('pickPending', true); return true; }
+  localStorage.removeItem('pickPending'); LS.set('pickAsked', keys); // 真的弹出来了才算问过
+  if (!document.body.classList.contains('pick-open')) openPick();
+  return true;
 }
 $('#btnSync').onclick = () => cloudSync(true);
 
 // 按章同步：拿目录 → 对出要的书里哪些章本地没有 → 只下载这些 → 拼成跟整包一样的格式交给 importLibrary
-async function syncByChapter(key, v, btn, base = DATA) {
+async function syncByChapter(key, v, btn, base = DATA, job = { on: true }) {
   const { idx, k } = await fetchIdx(key, v, base);
   await applyAliases(idx.aliases);
   if (idx.inbox) LS.set('inboxAck', idx.inbox); // 电脑收到了哪一版笔记、哪些处理过了
@@ -544,14 +629,14 @@ async function syncByChapter(key, v, btn, base = DATA) {
     for (const c of b.chapters) if (!have.has(c.f)) need.add(c.f);
     let coverOk = true;
     if (b.cover) { const cv = await DB.get('covers', id); coverOk = !!(cv && cv.pcId === b.cover); if (!coverOk) need.add(b.cover); }
-    todo.push({ b, have, coverOk });
+    todo.push({ b, have, coverOk, old });
   }
   const got = new Map(), list = [...need];
   let done = 0;
-  if (list.length) btn.textContent = `同步中 0/${list.length}`;
-  await pool(list, 6, async (f) => { got.set(f, await fetchPart(k, f, base)); btn.textContent = `同步中 ${++done}/${list.length}`; });
-  const books = todo.map(({ b, have, coverOk }) => ({
-    key: b.key, title: b.title, h: b.h,
+  if (list.length && job.on) btn.textContent = `同步中 0/${list.length}`;
+  await pool(list, 6, async (f) => { got.set(f, await fetchPart(k, f, base)); done++; if (job.on) btn.textContent = `同步中 ${done}/${list.length}`; });
+  const books = todo.map(({ b, have, coverOk, old }) => ({
+    key: b.key, title: b.title, h: b.h, oc: old, // oc：手机上原来的各章，交给 importLibrary 对照，不用再读一遍
     chapters: b.chapters.map((c) => ({ t: c.t, v: c.v, x: have.has(c.f) ? have.get(c.f).x : JSON.parse(got.get(c.f)).x, f: c.f })),
     cover: !b.cover ? null : coverOk ? undefined : got.get(b.cover), // undefined = 封面没变，不动它
     coverId: b.cover || null,
@@ -568,7 +653,7 @@ function askKey() {
   $('#keyOk').onclick = async () => {
     const k = inp.value.trim();
     if (normKey(k).length < 10) { toast('密钥不完整'); return; }
-    LS.set('syncKey', k); LS.set('cloudVer', ''), LS.set('cloudAt', 0);
+    LS.set('syncKey', k); forceResync();
     document.body.classList.remove('key-open');
     updateSyncBtn();
     await cloudSync(true);
@@ -634,12 +719,12 @@ async function renderShelf() {
   const covers = Object.fromEntries((await DB.all('covers')).map((c) => [c.id, c.phone || c.pc]));
   $('#books').innerHTML = books.map((b) => {
     const p = progOf(b.id);
-    const dc = doneCount(b.id);
+    const dc = doneCount(b.id, b.tl);
     const unread = dc !== null ? Math.max(0, b.count - dc) : p ? Math.max(0, b.count - p.c - (p.r >= DONE ? 1 : 0)) : b.count;
     const txt = unread ? `${unread} 章未读` : '已读完';
     const dot = b.upd && b.upd.length ? '<i class="dot"></i>' : '';
     return `<div class="book" data-id="${esc(b.id)}">
-      ${covers[b.id] ? `<div class="cover img" style="background-image:url(${covers[b.id]})">${dot}</div>`
+      ${covers[b.id] ? `<div class="cover img" style="background-image:url(${esc(covers[b.id])})">${dot}</div>`
         : `<div class="cover" style="${coverStyle(b.title)}">${dot}<div class="ct ${b.title.length > 9 ? 'xl' : b.title.length > 6 ? 'l' : ''}">${esc(b.title.slice(0, 16))}</div>
       <div class="cs">${b.source === 'pc' ? '我的书' : ''}</div></div>`}
       <div class="name">${esc(b.title)}</div><div class="prog${unread && p ? ' unread' : ''}">${txt}</div>
@@ -652,7 +737,7 @@ async function renderShelf() {
     const p = progOf(last.id);
     let ct = p.t; // 进度里记了章名，不用把整本书读出来
     if (!ct) { const c = await DB.get('content', last.id); ct = c && c.chapters[p.c] ? c.chapters[p.c].t : ''; }
-    const ldc = doneCount(last.id);
+    const ldc = doneCount(last.id, last.tl);
     const left = ldc !== null ? Math.max(0, last.count - ldc) : Math.max(0, last.count - p.c - (p.r >= DONE ? 1 : 0));
     rc.innerHTML = `<div class="lbl">继续阅读</div><div class="t">${esc(last.title)}</div><div class="c">${esc(ct)}${left ? ` · 还有 ${left} 章未读` : ''}</div>`;
     rc.dataset.id = last.id; rc.hidden = false;
@@ -760,7 +845,8 @@ async function confirmDelete(b) {
   const ok = await sheet(msg, [{ label: '删除', value: 1, danger: true }]);
   if (!ok) return false;
   await DB.del('books', b.id); await DB.del('content', b.id);
-  if (pc) setChoice(b.id.slice(3), false); else { localStorage.removeItem('prog:' + b.id); localStorage.removeItem('pos:' + b.id); await DB.del('covers', b.id); }
+  if (pc) setChoice(b.id.slice(3), false);
+  else { for (const pre of ['prog:', 'pos:', 'marks:', 'notes:']) localStorage.removeItem(pre + b.id); await DB.del('covers', b.id); } // 导入的书是真的删：书签、笔记不留
   toast(`已删除《${b.title}》`);
   return true;
 }
@@ -816,10 +902,10 @@ async function restoreBackup(data) {
   if (!ok) { toast('没有恢复', 1200); return; }
   for (const b of data.books || []) { await DB.put('books', b.meta); await DB.put('content', { id: b.meta.id, chapters: b.chapters }); }
   for (const c of data.covers || []) await DB.put('covers', c);
-  for (const [k, v] of Object.entries(data.ls || {})) localStorage.setItem(k, v);
+  for (const [k, v] of Object.entries(data.ls || {})) if (BACKUP_KEYS.includes(k) || BACKUP_PREFIX.some((p) => k.startsWith(p))) localStorage.setItem(k, v);
   Object.assign(settings, DEFAULTS, LS.get('settings', {})); applySettings();
   notesChanged();
-  LS.set('cloudVer', ''), LS.set('cloudAt', 0); // 下次同步重新对一遍
+  forceResync(); // 下次同步重新对一遍
   toast(`已恢复 ${n} 本书和阅读进度`, 3000);
 }
 
@@ -910,7 +996,7 @@ const pickState = () => Object.fromEntries($$('#pickList .sw').map((i) => [i.dat
 $('#pickRescan').onclick = async () => {
   const keep = pickState();
   $('#pickRescan').textContent = '扫描中…';
-  LS.set('cloudVer', ''), LS.set('cloudAt', 0);
+  forceResync();
   await cloudSync(true, false);
   $('#pickRescan').textContent = '重新扫描';
   renderPick(keep);
@@ -928,7 +1014,7 @@ $('#pickOk').onclick = async () => {
     if (on && !b) needAdd = true;
   }
   LS.set('syncChoice', ch);
-  if (needAdd) { LS.set('cloudVer', ''), LS.set('cloudAt', 0); await cloudSync(true, false); }
+  if (needAdd) { forceResync(); await cloudSync(true, false); }
   if (removed.length) setTimeout(() => toast(`${removed.join('、')} 已移出书架，进度留着`, 3000), needAdd ? 3600 : 0);
   else if (!needAdd) toast('已保存');
   renderShelf();
@@ -969,14 +1055,46 @@ function secHtml(i) {
   return `<section class="chap" data-i="${i}">${ch.v ? `<div class="vol">${esc(ch.v)}</div>` : ''}<h2>${esc(ch.t)}</h2>${chapterHtml(ch)}${end}</section>`;
 }
 
-function renderChapter(ratio = 0) {
-  R.moved = false;
+// 重画之前记下屏幕最上面那一段；重画之后把它放回原来的高度。正文变长变短、前面插了字，眼前这一段都不动。
+// 以前只按「读到百分之几」放回去：正在跟着读的章后面又写了一截，就会被带到新的结尾，中间那截直接跳过去了
+function topAnchor() {
+  const sec = secEl(R.c);
+  if (!sec) return null;
+  const top = scroller.getBoundingClientRect().top, ps = [...sec.querySelectorAll('p')];
+  for (let i = 0; i < ps.length; i++) {
+    const r = ps[i].getBoundingClientRect();
+    if (r.bottom > top + 1) return { i, text: ps[i].textContent, prev: i ? ps[i - 1].textContent : '', off: r.top - top };
+  }
+  return ps.length ? { i: ps.length - 1, text: ps[ps.length - 1].textContent, prev: '', off: ps[ps.length - 1].getBoundingClientRect().top - top } : null;
+}
+function restoreAnchor(a) {
+  const sec = a && secEl(R.c);
+  if (!sec) return false;
+  const ps = [...sec.querySelectorAll('p')];
+  let at = -1;
+  ps.forEach((p, i) => { if (p.textContent === a.text && (at < 0 || Math.abs(i - a.i) < Math.abs(at - a.i))) at = i; }); // 一样的段落有好几段，认离原来位置最近的
+  if (at < 0 && a.prev) { const j = ps.findIndex((p) => p.textContent === a.prev); if (j >= 0 && j + 1 < ps.length) at = j + 1; } // 这一段自己被改了：认它的上一段
+  if (at < 0) return false;
+  scroller.scrollTop += ps[at].getBoundingClientRect().top - scroller.getBoundingClientRect().top - a.off;
+  return true;
+}
+// 同步改了屏幕上的章、当时正选着字没重画：选完了（记笔记的窗口也关了）补画
+function redrawStale() {
+  if (!R.book || !R.stale) return;
+  if (selActive() || document.body.classList.contains('note-open')) { setTimeout(redrawStale, 1500); return; }
+  const a = topAnchor(), r = curRatio(), m = R.moved;
+  renderChapter(r, a); R.moved = m;
+}
+
+// anchor：topAnchor() 记下的那一段。有它就把那一段放回原处，找不到才按比例
+function renderChapter(ratio = 0, anchor) {
+  R.moved = false; R.stale = false;
   $('#content').innerHTML = secHtml(R.c);
   markNoted();
   $('#readTitle').textContent = R.book.title;
   setCur(R.c, true);
   requestAnimationFrame(() => {
-    setRatio(ratio);
+    if (!restoreAnchor(anchor)) setRatio(ratio);
     updateInfo(); saveProgress();
     fillDown(); fillUp();
   });
@@ -1038,11 +1156,46 @@ function updTitles(upd, chapters) {
   return (upd || []).map((u) => (typeof u === 'number' ? (chapters[u] || {}).t : u)).filter(Boolean);
 }
 // 有红点的章当成没读：「读完」拿掉；读到一半的保留位置
-function markUnread(id, titles) {
+// scale：这次变长变短了的章（章名 → 旧字数 ÷ 新字数）。读到的位置按字数折算，还是落在原来那段字上；
+// 读完的章后面又接着写了，就停在原来的结尾，不会被带到新的结尾。没变长短的照旧：读完的回到章首，读到一半的不动
+function markUnread(id, titles, scale) {
+  const pos = getPos(id), dotted = new Set(titles);
+  if (pos) {
+    let changed = false;
+    for (const t of new Set([...titles, ...(scale ? scale.keys() : [])])) {
+      const e = pos[t];
+      if (!e) continue;
+      const k = scale && scale.get(t);
+      const r = k ? clamp((e[1] && e[0] >= DONE ? 1 : e[0]) * k, 0, 1) : dotted.has(t) && e[1] ? 0 : e[0];
+      pos[t] = [Math.round(r * 1000) / 1000, dotted.has(t) ? 0 : e[1]];
+      changed = true;
+    }
+    if (changed) LS.set('pos:' + id, pos);
+  }
+  if (!scale || !scale.size) return;
+  const p = progOf(id);
+  if (p && p.t && scale.has(p.t)) LS.set('prog:' + id, { ...p, r: clamp((p.r || 0) * scale.get(p.t), 0, 1) });
+  const marks = LS.get('marks:' + id, null);
+  if (marks && marks.some((m) => scale.has(m.t))) LS.set('marks:' + id, marks.map((m) => (scale.has(m.t) ? { ...m, r: Math.round(clamp(m.r * scale.get(m.t), 0, 1) * 1000) / 1000 } : m)));
+}
+// 电脑上只改了章名、重排了章号（正文没变）：back 是 旧章名 → 新章名。读过的记录、进度、书签、笔记都跟着新名字走
+function followRenames(id, back) {
   const pos = getPos(id);
-  if (!pos || !titles.length) return;
-  for (const t of titles) if (pos[t]) pos[t] = [pos[t][1] ? 0 : pos[t][0], 0];
-  LS.set('pos:' + id, pos);
+  if (pos) {
+    let changed = false;
+    for (const [o, n] of back) if (pos[o] && !pos[n]) { pos[n] = pos[o]; delete pos[o]; changed = true; }
+    if (changed) LS.set('pos:' + id, pos);
+  }
+  const p = progOf(id);
+  if (p && p.t && back.has(p.t)) LS.set('prog:' + id, { ...p, t: back.get(p.t) });
+  const marks = LS.get('marks:' + id, null);
+  if (marks && marks.some((m) => back.has(m.t))) LS.set('marks:' + id, marks.map((m) => (back.has(m.t) ? { ...m, t: back.get(m.t) } : m)));
+  const notes = LS.get('notes:' + id, null);
+  if (notes && notes.some((n) => back.has(n.t))) {
+    // 笔记的编号本来是连章名一起算的：先把编号定住再改章名，电脑上「处理过」的记号才对得上
+    LS.set('notes:' + id, notes.map((n) => (back.has(n.t) ? { ...n, u: noteUid(n), t: back.get(n.t) } : n)));
+    notesChanged();
+  }
 }
 // V15.6.2 一次性修正：红点转成章名；有红点却被标成「读完」的章改回没读
 async function fixDots() {
@@ -1067,16 +1220,20 @@ function resetReading(id, firstTitle) {
 }
 // V16.2.1 补救：换成新版的那次同步如果是旧版 APP 做的，进度没清。
 // 每本书查一次（查过的记 j）：读过的章有 3 章以上、却一章都不在书里了，就照整本重写处理
+// V16.5.0 顺带给以前存的书补上章名单（tl），书架算「几章未读」要用
 async function fixStale() {
   for (const b of await DB.all('books')) {
-    if (b.source !== 'pc' || b.j) continue;
+    const check = b.source === 'pc' && !b.j;
+    if (!check && b.tl) continue;
     const chapters = ((await DB.get('content', b.id)) || {}).chapters || [];
     const pos = getPos(b.id), p = progOf(b.id);
-    if (pos && p && chapters.length) {
+    if (check && pos && p && chapters.length) {
       const has = new Set(chapters.map((c) => c.t)), keys = Object.keys(pos);
       if (keys.length >= 3 && !keys.some((t) => has.has(t)) && !(p.t && has.has(p.t))) resetReading(b.id, chapters[0].t);
     }
-    b.j = 1; await DB.put('books', b);
+    if (b.source === 'pc') b.j = 1;
+    b.tl = chapters.map((c) => c.t);
+    await DB.put('books', b);
   }
 }
 
@@ -1145,9 +1302,12 @@ function resumeRatio(i) {
   return e && e[0] < DONE ? e[0] : 0;
 }
 // 读完了几章（没有记录就返回 null，用旧算法）
-function doneCount(id) {
+// titles：书里现在有的章名（书的信息里的 tl）。改过名、删掉了的章留下的旧记录不算数，不然「几章未读」会少算
+function doneCount(id, titles) {
   const pos = getPos(id);
-  return pos ? Object.values(pos).filter((v) => v[1]).length : null;
+  if (!pos) return null;
+  const has = titles && new Set(titles);
+  return Object.entries(pos).filter(([t, v]) => v[1] && (!has || has.has(t))).length;
 }
 let saveT;
 scroller.addEventListener('scroll', () => {
@@ -1194,7 +1354,7 @@ function closeBook() {
   $('#shelf').classList.add('active');
   document.body.classList.remove('menu-on');
   renderShelf();
-  if (pendingPick) { pendingPick = false; openPick(); }
+  if (LS.get('pickPending', false)) askNewBooks(false);
 }
 $('#btnBack').onclick = () => { if (history.state && history.state.reader) history.back(); else closeBook(); };
 window.addEventListener('popstate', () => { if (R.book) closeBook(); });
@@ -1488,7 +1648,7 @@ document.addEventListener('selectionchange', () => {
     const text = sel.toString().replace(/\s+/g, ' ').trim();
     if (p && text) info = { p, text };
   }
-  if (selInfo && !info) selGoneAt = Date.now();
+  if (selInfo && !info) { selGoneAt = Date.now(); if (R.stale) setTimeout(redrawStale, 800); }
   selInfo = info;
   if (info) selLast = info;
   clearTimeout(selHideT);
@@ -1530,6 +1690,7 @@ const gh = (path, opt = {}) => fetch('https://api.github.com/repos/' + GH_REPO +
   headers: { Authorization: 'Bearer ' + ghToken(), Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } });
 // 每条笔记的编号。改了内容就算新的一条，电脑上「处理过」的记号不会错安到改过的笔记上
 function noteUid(n) {
+  if (n.u) return n.u; // 章改过名的笔记：编号在改名前定住了（见 followRenames）
   const str = [n.t, n.q, n.k || 0, n.s || '', n.n || ''].join('\u0001');
   let h = 5381;
   for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
@@ -1580,15 +1741,15 @@ async function pushNotes() {
     const body = { message: 'notes', branch: 'inbox', content: await sealNotes(payload) };
     for (let i = 0; ; i++) {
       const cur = await gh('/contents/notes.bin?ref=inbox');
-      if (cur.status === 401) throw new Error('令牌不对，或者过期了');
+      if (cur.status === 401) { setTokenBad(true); throw new Error('令牌不对，或者过期了'); }
       if (cur.ok) body.sha = (await cur.json()).sha; else delete body.sha;
       const r = await gh('/contents/notes.bin', { method: 'PUT', body: JSON.stringify(body) });
       if (r.ok) break;
-      if (r.status === 401) throw new Error('令牌不对，或者过期了');
+      if (r.status === 401) { setTokenBad(true); throw new Error('令牌不对，或者过期了'); }
       if (r.status === 403 || r.status === 404) throw new Error('令牌没有写「书房数据」仓库的权限');
       if ((r.status !== 409 && r.status !== 422) || i >= 1) throw new Error('GitHub 没收下（' + r.status + '）'); // 409：刚好撞上别的写入，重拿一次再写
     }
-    LS.set('notesSent', payload.at); LS.set('notesErr', '');
+    LS.set('notesSent', payload.at); LS.set('notesErr', ''); setTokenBad(false);
     if (LS.get('notesRev', 0) === rev) LS.set('notesDirty', false); // 送的过程中又记了新的：留着，下面再送一次
   } catch (e) {
     LS.set('notesErr', e instanceof TypeError ? '没连上网，稍后自动再试' : e.message);
@@ -1597,6 +1758,14 @@ async function pushNotes() {
     if (!LS.get('notesErr', '') && LS.get('notesDirty', false)) { clearTimeout(notesT); notesT = setTimeout(pushNotes, 1500); }
   }
 }
+// GitHub 令牌被拒（过期了、被删了）：书架顶上出一条提醒，点它去换；令牌一好用提醒自己收起来。
+// 不提醒的话用户不会知道：笔记悄悄送不出去，同步也悄悄退回每小时只能问 60 次的慢路
+function setTokenBad(bad) {
+  if (!!LS.get('tokenBad', 0) !== bad) { if (bad) LS.set('tokenBad', Date.now()); else localStorage.removeItem('tokenBad'); }
+  showTokBar();
+}
+function showTokBar() { $('#tokBar').hidden = !(ghToken() && LS.get('tokenBad', 0)); }
+$('#tokBar').onclick = () => askToken();
 function askToken() {
   const inp = $('#tokInput');
   inp.value = ''; inp.placeholder = ghToken() ? '已经设好了；要换就贴新的令牌' : 'github_pat_…';
@@ -1604,7 +1773,7 @@ function askToken() {
   document.body.classList.add('tok-open');
   const close = () => { document.body.classList.remove('tok-open'); inp.blur(); };
   $('#tokCancel').onclick = close;
-  $('#tokOff').onclick = () => { localStorage.removeItem('ghToken'); close(); toast('关掉了，笔记不再自动送到电脑'); if (R.book && tocTab === 'notes') renderTocTab(); };
+  $('#tokOff').onclick = () => { localStorage.removeItem('ghToken'); setTokenBad(false); close(); toast('关掉了，笔记不再自动送到电脑'); if (R.book && tocTab === 'notes') renderTocTab(); };
   $('#tokOk').onclick = async () => {
     const t = inp.value.trim(), old = ghToken();
     if (!t) { close(); return; }
@@ -1891,9 +2060,10 @@ $('#ver').onclick = () => checkUpdate(true);
 $('#ver').innerHTML = `书房 V${VERSION} · <u>检查更新</u>`;
 document.addEventListener('visibilitychange', () => { if (document.hidden) saveProgress(); });
 applySettings();
+showTokBar();
 renderShelf();
 updateSyncBtn();
-migrateChoices().then(fixDots).then(fixStale).then(() => { renderShelf(); cloudSync(false); });
+migrateChoices().then(fixDots).then(fixStale).then(() => { renderShelf(); if (LS.get('pickPending', false)) askNewBooks(false); cloudSync(false); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { cloudSync(false); checkUpdate(false); } });
 setInterval(() => { if (!document.hidden) { cloudSync(false); pushNotes(); } }, 60000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) pushNotes(); });

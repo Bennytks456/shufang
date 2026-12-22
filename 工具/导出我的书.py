@@ -8,14 +8,15 @@
 每本书有固定编号（~/.shufang/书的编号.json），手机靠编号认书：
 认的是文件夹本身，所以文件夹改名编号不变；复制搬家的，就按章节名认回原来那本。
 """
-import base64, hashlib, json, re, subprocess, sys, tempfile, time
+import base64, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 DESKTOP = Path.home() / "Desktop"
-OUT = Path(__file__).resolve().parent.parent / "library.json"
+OUT = Path.home() / ".shufang" / "library.json"   # 明文书包只放在家目录里，不放进公开仓库的文件夹（以前放那里，靠 .gitignore 一行挡着）
 SKIP = {"Claude"}
 EXCLUDE_FILE = Path(__file__).resolve().parent.parent / "不同步的书.txt"
 IDS_FILE = Path.home() / ".shufang" / "书的编号.json"
+IDS_BAK = Path.home() / ".shufang" / "书的编号.备份.json"   # 上一个好的版本
 EXTRA_FILE = Path.home() / ".shufang" / "另外同步的文件夹.txt"
 
 
@@ -153,7 +154,10 @@ def cover_data(f):
 
 def stamp_of(files):
     """文件名 + 修改时间 + 大小：只要有一个文件的修改时间变了，结果就变"""
-    sig = [(str(f), f.stat().st_mtime_ns, f.stat().st_size) for _, f in files]
+    sig = []
+    for _, f in files:
+        st = f.stat()          # 每个文件只问一次（每 2 秒要问遍所有章）
+        sig.append((str(f), st.st_mtime_ns, st.st_size))
     return hashlib.sha256(json.dumps(sig, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
@@ -161,11 +165,38 @@ def chap_titles(files):
     return [re.sub(r"_", " ", f.stem, count=1).replace("_", " ") for _, f in files]
 
 
+def write_atomic(path, text):
+    """先写到旁边的临时文件再换名：写到一半被打断（断电、被杀掉），原来的文件还是好的。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, "utf-8")
+    os.replace(tmp, path)
+
+
 def load_ids():
-    try:
-        d = json.loads(IDS_FILE.read_text("utf-8"))
-    except Exception:
-        d = {}
+    """读书的编号。文件在、却读不出来，就用备份；备份也不行就报错停下。
+    绝不能当成「还没有编号」重新编：改过名的书会变成另一本书，手机上的进度、笔记就都对不上了。"""
+    d, found = None, False
+    for f in (IDS_FILE, IDS_BAK):
+        try:
+            text = f.read_text("utf-8")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            found = True
+            continue
+        found = True
+        try:
+            d = json.loads(text)
+        except ValueError:
+            d = None
+        if isinstance(d, dict) and isinstance(d.get("by_inode", {}), dict):
+            break
+        d = None
+    if d is None:
+        if found:
+            raise RuntimeError("书的编号读不出来（~/.shufang/书的编号.json 和备份都坏了），这次不同步")
+        d = {}      # 两个文件都没有：头一次用
     for k in ("by_inode", "titles", "aliases"):
         d.setdefault(k, {})
     return d
@@ -190,7 +221,7 @@ def assign_ids(scanned):
         best, score = None, 0.0
         for i in orphans:
             old = set(d["titles"].get(i, []))
-            if old and mine:
+            if old and mine and len(old & mine) >= 3:
                 s = len(old & mine) / min(len(old), len(mine))
                 if s > score:
                     best, score = i, s
@@ -208,8 +239,19 @@ def assign_ids(scanned):
         del d["by_inode"][ino]  # 旧文件夹的编号已经交给新文件夹了
     for b, files in scanned:
         d["titles"][ids[b.name]] = chap_titles(files)[:500]
-    IDS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    IDS_FILE.write_text(json.dumps(d, ensure_ascii=False, indent=1), "utf-8")
+    text = json.dumps(d, ensure_ascii=False, indent=1)
+    try:
+        old = IDS_FILE.read_text("utf-8")
+    except OSError:
+        old = None
+    if old != text:                 # 没变就不写（以前每 20 秒重写一次）
+        if old is not None:
+            try:
+                json.loads(old)     # 原来那份是好的才留作备份
+                shutil.copyfile(IDS_FILE, IDS_BAK)
+            except (ValueError, OSError):
+                pass
+        write_atomic(IDS_FILE, text)
     return ids, d["aliases"]
 
 

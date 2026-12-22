@@ -1,3 +1,24 @@
-library.json
+# 这个仓库是公开的。只收下面点了名的文件，别的一律不进仓库：
+# 防止明文书包、手机导出的备份、调试时留下的文件被 git add 顺手带上去。
+/*
+!/.gitignore
+!/app.js
+!/index.html
+!/style.css
+!/sw.js
+!/zip.js
+!/manifest.webmanifest
+!/version.json
+!/icon-180.png
+!/icon-192.png
+!/icon-512.png
+!/工具/
+/工具/*
+!/工具/*.py
+!/工具/测试/
+/工具/测试/*
+!/工具/测试/*.py
+!/工具/测试/*.mjs
+!/工具/测试/*.md
 .DS_Store
-不同步的书.txt
+__pycache__/
